@@ -16,6 +16,7 @@ public class IdentityProvider {
     private String providerType;
     private Map<String, String> providerDetails = new LinkedHashMap<>();
     private Map<String, String> attributeMapping = new LinkedHashMap<>();
+    private Map<String, String> acrMapping = new LinkedHashMap<>();
     private List<String> idpIdentifiers = new ArrayList<>();
     private long creationDate;
     private long lastModifiedDate;
@@ -40,6 +41,9 @@ public class IdentityProvider {
 
     public Map<String, String> getAttributeMapping() { return attributeMapping; }
     public void setAttributeMapping(Map<String, String> attributeMapping) { this.attributeMapping = attributeMapping; }
+
+    public Map<String, String> getAcrMapping() { return acrMapping; }
+    public void setAcrMapping(Map<String, String> acrMapping) { this.acrMapping = acrMapping; }
 
     public List<String> getIdpIdentifiers() { return idpIdentifiers; }
     public void setIdpIdentifiers(List<String> idpIdentifiers) { this.idpIdentifiers = idpIdentifiers; }

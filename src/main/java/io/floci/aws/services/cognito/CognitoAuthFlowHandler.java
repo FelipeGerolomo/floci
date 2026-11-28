@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SmithyValidationErrors;
+import io.floci.aws.services.cognito.model.CognitoAuthenticationContext;
 import io.floci.aws.services.cognito.model.CognitoGroup;
 import io.floci.aws.services.cognito.model.CognitoUser;
 import io.floci.aws.services.cognito.model.UserPool;
@@ -98,7 +99,15 @@ final class CognitoAuthFlowHandler {
     private record SrpSession(String userPoolId, String username, String clientId,
                               String aHex, String bHex, String bPublicHex,
                               String secretBlockBase64, Map<String, String> clientMetadata,
-                              Instant expiresAt, boolean recordAuthEvent) {}
+                              Instant expiresAt, boolean recordAuthEvent, int targetLevel,
+                              CognitoAuthenticationContext priorContext) {
+        SrpSession(String userPoolId, String username, String clientId, String aHex, String bHex,
+                   String bPublicHex, String secretBlockBase64, Map<String, String> clientMetadata,
+                   Instant expiresAt, boolean recordAuthEvent) {
+            this(userPoolId, username, clientId, aHex, bHex, bPublicHex, secretBlockBase64, clientMetadata,
+                    expiresAt, recordAuthEvent, 0, null);
+        }
+    }
 
     /** {@code authEventId}, here and in the other challenge sessions, is the sign-in event to finish, or null. */
     private record PasswordChangeSession(String userPoolId, String username, String clientId, Instant expiresAt,
@@ -109,7 +118,8 @@ final class CognitoAuthFlowHandler {
     private record TotpSession(String userPoolId, String username, String clientId,
                                TotpPhase phase, Map<String, String> clientMetadata,
                                String triggerSource, Instant expiresAt, String secret,
-                               AtomicInteger failedAttempts, String authEventId) {}
+                               AtomicInteger failedAttempts, String authEventId,
+                               CognitoAuthenticationContext context) {}
 
     /**
      * A pending SMS_MFA, email MFA (EMAIL_OTP) or SELECT_MFA_TYPE challenge after a first factor.
@@ -117,7 +127,7 @@ final class CognitoAuthFlowHandler {
      */
     private record MfaSession(String userPoolId, String username, String clientId, String challengeName,
                               List<String> choices, Map<String, String> clientMetadata, String triggerSource,
-                              Instant expiresAt, String authEventId) {}
+                              Instant expiresAt, String authEventId, CognitoAuthenticationContext context) {}
 
     /**
      * Correlates a USER_AUTH challenge response back to the InitiateAuth/RespondToAuthChallenge
@@ -127,7 +137,13 @@ final class CognitoAuthFlowHandler {
      * caller trigger an OTP send without ever starting a flow.
      */
     private record UserAuthSession(String userPoolId, String username, String clientId, String challengeName,
-                                   Instant expiresAt, boolean userExists, byte[] webAuthnChallenge) {}
+                                   Instant expiresAt, boolean userExists, byte[] webAuthnChallenge,
+                                   int targetLevel, CognitoAuthenticationContext priorContext) {
+        UserAuthSession(String userPoolId, String username, String clientId, String challengeName,
+                        Instant expiresAt, boolean userExists, byte[] webAuthnChallenge) {
+            this(userPoolId, username, clientId, challengeName, expiresAt, userExists, webAuthnChallenge, 0, null);
+        }
+    }
 
     static final class CustomAuthSession {
         final String userPoolId;
@@ -138,6 +154,7 @@ final class CognitoAuthFlowHandler {
         Map<String, String> clientMetadata = Map.of();
         String currentChallengeName;
         SrpSession srpSession;
+        CognitoAuthenticationContext context;
 
         CustomAuthSession(String userPoolId, String username, String clientId) {
             this.userPoolId = userPoolId;
@@ -360,7 +377,7 @@ final class CognitoAuthFlowHandler {
         if (state != null) {
             result.put("Session", issueTotpSession(state.userPoolId(), state.username(), state.clientId(),
                     TotpPhase.ASSOCIATED, state.clientMetadata(), state.triggerSource(), state.expiresAt(), secret,
-                    state.authEventId()));
+                    state.authEventId(), state.context()));
         }
         return result;
     }
@@ -403,7 +420,7 @@ final class CognitoAuthFlowHandler {
             totpSessions.remove(session, state);
             result.put("Session", issueTotpSession(state.userPoolId(), state.username(), state.clientId(),
                     TotpPhase.VERIFIED, state.clientMetadata(), state.triggerSource(), state.expiresAt(),
-                    state.secret(), state.authEventId()));
+                    state.secret(), state.authEventId(), state.context()));
         }
         return result;
     }
@@ -416,11 +433,11 @@ final class CognitoAuthFlowHandler {
 
     private String issueTotpSession(String poolId, String username, String clientId, TotpPhase phase,
                                     Map<String, String> metadata, String triggerSource, Instant expiresAt,
-                                    String secret, String authEventId) {
+                                    String secret, String authEventId, CognitoAuthenticationContext context) {
         purgeExpired(totpSessions, TotpSession::expiresAt);
         String token = buildSessionToken(poolId, username, clientId);
         totpSessions.put(token, new TotpSession(poolId, username, clientId, phase, metadata, triggerSource,
-                expiresAt, secret, new AtomicInteger(), authEventId));
+                expiresAt, secret, new AtomicInteger(), authEventId, context));
         return token;
     }
 
@@ -481,7 +498,9 @@ final class CognitoAuthFlowHandler {
         }
         Map<String, String> metadata = clientMetadata != null && !clientMetadata.isEmpty()
                 ? clientMetadata : state.clientMetadata();
-        return authenticationResult(pool, client, user, state.triggerSource(), metadata, state.authEventId(), true);
+        CognitoAuthenticationContext context = state.context() == null ? null : state.context().withFactor("otp");
+        return authenticationResult(pool, client, user, state.triggerSource(), metadata, state.authEventId(), true,
+                context);
     }
 
     private void countFailedTotpAttempt(String session, TotpSession state) {
@@ -506,12 +525,18 @@ final class CognitoAuthFlowHandler {
             return handleSelectChallenge(pool, client, session, responses, clientMetadata);
         }
         if ("PASSWORD".equals(challengeName)) {
-            rejectSimulatedUser(consumeUserAuthSession(pool, client, session, "PASSWORD"));
-            return authenticateWithPassword(pool, client, responses, clientMetadata, false);
+            UserAuthSession state = consumeUserAuthSession(pool, client, session, "PASSWORD");
+            rejectSimulatedUser(state);
+            requireUserAuthSessionUser(pool, state, responses.get("USERNAME"));
+            return authenticateWithPassword(pool, client, responses, clientMetadata, false,
+                    state.targetLevel(), state.priorContext());
         }
         if ("PASSWORD_SRP".equals(challengeName)) {
-            rejectSimulatedUser(consumeUserAuthSession(pool, client, session, "PASSWORD_SRP"));
-            return handleUserSrpAuth(pool, client, responses, clientMetadata, false);
+            UserAuthSession state = consumeUserAuthSession(pool, client, session, "PASSWORD_SRP");
+            rejectSimulatedUser(state);
+            requireUserAuthSessionUser(pool, state, responses.get("USERNAME"));
+            return handleUserSrpAuth(pool, client, responses, clientMetadata, false,
+                    state.targetLevel(), state.priorContext());
         }
         if ("SMS_MFA".equals(challengeName)) {
             return handleMessageMfaChallenge(pool, client, "SMS_MFA", session, responses, clientMetadata);
@@ -525,8 +550,9 @@ final class CognitoAuthFlowHandler {
             return handleSelectMfaType(pool, client, session, responses, clientMetadata);
         }
         if ("EMAIL_OTP".equals(challengeName) || "SMS_OTP".equals(challengeName)) {
-            rejectSimulatedUser(consumeUserAuthSession(pool, client, session, challengeName));
-            return handleOtpChallengeResponse(pool, client, challengeName, responses, clientMetadata);
+            UserAuthSession state = consumeUserAuthSession(pool, client, session, challengeName);
+            rejectSimulatedUser(state);
+            return handleOtpChallengeResponse(pool, client, challengeName, responses, clientMetadata, state);
         }
         if ("WEB_AUTHN".equals(challengeName)) {
             return handleWebAuthnChallengeResponse(pool, client, session, responses, clientMetadata);
@@ -562,7 +588,7 @@ final class CognitoAuthFlowHandler {
             }
             CognitoUser user = applyNewPasswordAttributes(pool, pending.username(), responses);
             return completePrimaryAuth(pool, client, user, "TokenGeneration_NewPasswordChallenge", clientMetadata,
-                    pending.authEventId());
+                    pending.authEventId(), CognitoAuthenticationContext.of("pwd"));
         }
         throw new AwsException("InvalidParameterException", "Unsupported challenge: " + challengeName, 400);
     }
@@ -606,6 +632,13 @@ final class CognitoAuthFlowHandler {
     private Map<String, Object> authenticateWithPassword(UserPool pool, UserPoolClient client,
                                                           Map<String, String> params, Map<String, String> clientMetadata,
                                                           boolean recordAuthEvent) {
+        return authenticateWithPassword(pool, client, params, clientMetadata, recordAuthEvent, 0, null);
+    }
+
+    private Map<String, Object> authenticateWithPassword(UserPool pool, UserPoolClient client,
+                                                          Map<String, String> params, Map<String, String> clientMetadata,
+                                                          boolean recordAuthEvent, int targetLevel,
+                                                          CognitoAuthenticationContext priorContext) {
         String username = params.get("USERNAME");
         String password = params.get("PASSWORD");
         if (username == null) throw new AwsException("InvalidParameterException", "USERNAME is required", 400);
@@ -619,7 +652,10 @@ final class CognitoAuthFlowHandler {
             return buildNewPasswordRequiredChallenge(pool, client, user, authEventId);
         }
 
-        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata, authEventId);
+        CognitoAuthenticationContext context = priorContext == null ? CognitoAuthenticationContext.of("pwd")
+                : priorContext.withFactor("pwd");
+        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata,
+                authEventId, context, targetLevel);
     }
 
     /**
@@ -657,13 +693,20 @@ final class CognitoAuthFlowHandler {
      * session for the code already sent.
      */
     String startManagedLoginEmailOtp(UserPool pool, UserPoolClient client, String username) {
-        CognitoUser user = emailOtpRecipient(pool, username);
+        return startManagedLoginOtp(pool, client, username, "EMAIL_OTP");
+    }
+
+    String startManagedLoginOtp(UserPool pool, UserPoolClient client, String username, String challenge) {
+        if (!"EMAIL_OTP".equals(challenge) && !"SMS_OTP".equals(challenge)) {
+            throw new AwsException("InvalidParameterException", "Unsupported sign-in challenge", 400);
+        }
+        CognitoUser user = otpRecipient(pool, username, challenge);
         if (user == null) {
-            return (String) userAuthChallengeResponse(pool, client, username, "EMAIL_OTP", null,
+            return (String) userAuthChallengeResponse(pool, client, username, challenge, null,
                     Map.of("USERNAME", username), false).get("Session");
         }
         try {
-            return (String) startUserAuthChallenge(pool, client, user, "EMAIL_OTP",
+            return (String) startUserAuthChallenge(pool, client, user, challenge,
                     allowedUserAuthChallenges(pool, user), false, Map.of(), Map.of()).get("Session");
         } catch (AwsException exception) {
             if (!"LimitExceededException".equals(exception.getErrorCode())) {
@@ -671,7 +714,7 @@ final class CognitoAuthFlowHandler {
             }
             // The code sent moments ago is still live, and this session takes it. Refusing would tell
             // this user from an unknown one, who is never sent a code and so never reaches the limit.
-            return (String) userAuthChallengeResponse(pool, client, user, "EMAIL_OTP", null,
+            return (String) userAuthChallengeResponse(pool, client, user, challenge, null,
                     Map.of("USERNAME", user.getUsername())).get("Session");
         }
     }
@@ -680,7 +723,7 @@ final class CognitoAuthFlowHandler {
      * The user {@code username} names when an emailed code may sign them in, or null for a user who is
      * unknown, cannot sign in, or has no verified email.
      */
-    private CognitoUser emailOtpRecipient(UserPool pool, String username) {
+    private CognitoUser otpRecipient(UserPool pool, String username, String challenge) {
         CognitoUser user;
         try {
             user = service.adminGetUser(pool.getId(), username);
@@ -696,7 +739,7 @@ final class CognitoAuthFlowHandler {
             // Why a user cannot sign in shows only after a correct code, which this user is not sent.
             return null;
         }
-        return allowedUserAuthChallenges(pool, user).contains("EMAIL_OTP") ? user : null;
+        return allowedUserAuthChallenges(pool, user).contains(challenge) ? user : null;
     }
 
     /**
@@ -708,13 +751,22 @@ final class CognitoAuthFlowHandler {
      * or gone. Why a user cannot sign in shows only after a correct code.
      */
     CognitoUser completeManagedLoginEmailOtp(UserPool pool, UserPoolClient client, String session, String code) {
-        UserAuthSession state = findUserAuthSession(pool, client, session, "EMAIL_OTP");
+        return completeManagedLoginOtp(pool, client, session, code, "EMAIL_OTP");
+    }
+
+    CognitoUser completeManagedLoginOtp(UserPool pool, UserPoolClient client, String session, String code,
+                                        String challenge) {
+        if (!"EMAIL_OTP".equals(challenge) && !"SMS_OTP".equals(challenge)) {
+            throw new AwsException("InvalidParameterException", "Unsupported sign-in challenge", 400);
+        }
+        UserAuthSession state = findUserAuthSession(pool, client, session, challenge);
         if (!state.userExists()) {
             throw new AwsException("CodeMismatchException", CODE_MISMATCH, 400);
         }
         // The code store redeems a code once, so of the requests answering this session, or another of the
         // user's sessions, with the code at once, one gets past here and the rest get CodeMismatchException.
-        service.consumeSignInOtp(pool.getId(), state.username(), VerificationCode.Purpose.EMAIL_OTP, code);
+        service.consumeSignInOtp(pool.getId(), state.username(), "EMAIL_OTP".equals(challenge)
+                ? VerificationCode.Purpose.EMAIL_OTP : VerificationCode.Purpose.SMS_OTP, code);
         // RespondToAuthChallenge may have spent the session since it was found. The code is what signs in;
         // removing the session only stops it being answered again.
         synchronized (userAuthSessionLock) {
@@ -727,6 +779,50 @@ final class CognitoAuthFlowHandler {
         }
         firePostAuthentication(pool, client, user, Map.of(), false);
         return user;
+    }
+
+    record ManagedWebAuthnResult(CognitoUser user, String method) {}
+
+    Map<String, Object> startManagedLoginWebAuthn(UserPool pool, UserPoolClient client, String username) {
+        CognitoUser user;
+        try {
+            user = service.adminGetUser(pool.getId(), username);
+        } catch (AwsException e) {
+            if (!"UserNotFoundException".equals(e.getErrorCode())) {
+                throw e;
+            }
+            user = null;
+        }
+        if (user != null) {
+            try {
+                requireSignInEligible(user);
+                if (!allowedUserAuthChallenges(pool, user).contains("WEB_AUTHN")) {
+                    user = null;
+                }
+            } catch (AwsException expected) {
+                user = null;
+            }
+        }
+        if (user != null) {
+            return issueWebAuthnChallenge(pool, client, user, null, Map.of(), 0, null);
+        }
+        byte[] challenge = service.newWebAuthnChallenge();
+        String options = service.webAuthnRequestOptions(pool, new CognitoUser(), challenge,
+                Duration.ofMinutes(client.getAuthSessionValidity()).toMillis());
+        return userAuthChallengeResponse(pool, client, username, "WEB_AUTHN", null,
+                Map.of("USERNAME", username, "CREDENTIAL_REQUEST_OPTIONS", options), false, challenge);
+    }
+
+    ManagedWebAuthnResult completeManagedLoginWebAuthn(UserPool pool, UserPoolClient client, String session,
+                                                      String credentialJson) {
+        UserAuthSession state = consumeUserAuthSession(pool, client, session, "WEB_AUTHN");
+        rejectSimulatedUser(state);
+        CognitoUser user = service.adminGetUser(pool.getId(), state.username());
+        requireSignInEligible(user);
+        CognitoService.VerifiedWebAuthnFactor verified = service.verifyWebAuthnSignIn(pool, user.getUsername(),
+                state.webAuthnChallenge(), credentialJson);
+        firePostAuthentication(pool, client, user, Map.of(), false);
+        return new ManagedWebAuthnResult(user, verified.method());
     }
 
     /**
@@ -765,6 +861,9 @@ final class CognitoAuthFlowHandler {
 
     private Map<String, Object> handleRefreshToken(UserPool pool, UserPoolClient client,
                                                     Map<String, String> params, Map<String, String> clientMetadata) {
+        if (CognitoService.refreshTokenRotationEnabled(client)) {
+            throw new AwsException("NotAuthorizedException", "REFRESH_TOKEN_AUTH is unavailable with refresh token rotation", 400);
+        }
         String refreshToken = params.get("REFRESH_TOKEN");
         if (refreshToken == null) throw new AwsException("InvalidParameterException", "REFRESH_TOKEN is required", 400);
         String[] parts = service.parseRefreshToken(refreshToken);
@@ -812,7 +911,8 @@ final class CognitoAuthFlowHandler {
                 clientMetadata, "TokenGeneration_RefreshTokens", scopes);
         Map<String, Object> result = new HashMap<>();
         result.put("AuthenticationResult", service.accessAndIdTokens(user, pool, client, override, refreshTokenUuid,
-                scopes, CognitoService.refreshTokenAuthTime(parts, iat)));
+                scopes, CognitoService.refreshTokenAuthTime(parts, iat),
+                CognitoService.refreshTokenContext(parts)));
         return result;
     }
 
@@ -922,6 +1022,13 @@ final class CognitoAuthFlowHandler {
     private Map<String, Object> handleUserSrpAuth(UserPool pool, UserPoolClient client,
                                                     Map<String, String> authParameters,
                                                     Map<String, String> clientMetadata, boolean recordAuthEvent) {
+        return handleUserSrpAuth(pool, client, authParameters, clientMetadata, recordAuthEvent, 0, null);
+    }
+
+    private Map<String, Object> handleUserSrpAuth(UserPool pool, UserPoolClient client,
+                                                    Map<String, String> authParameters,
+                                                    Map<String, String> clientMetadata, boolean recordAuthEvent,
+                                                    int targetLevel, CognitoAuthenticationContext priorContext) {
         String username = authParameters.get("USERNAME");
         String aHex = authParameters.get("SRP_A");
         if (username == null || aHex == null) {
@@ -937,12 +1044,20 @@ final class CognitoAuthFlowHandler {
             throw new AwsException("NotAuthorizedException", "User does not support SRP auth", 400);
         }
 
-        return buildSrpChallenge(pool, client, user, aHex, clientMetadata, null, recordAuthEvent);
+        return buildSrpChallenge(pool, client, user, aHex, clientMetadata, null, recordAuthEvent, targetLevel,
+                priorContext);
     }
 
     private Map<String, Object> buildSrpChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
                                                   String aHex, Map<String, String> clientMetadata,
                                                   CustomAuthSession custom, boolean recordAuthEvent) {
+        return buildSrpChallenge(pool, client, user, aHex, clientMetadata, custom, recordAuthEvent, 0, null);
+    }
+
+    private Map<String, Object> buildSrpChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                  String aHex, Map<String, String> clientMetadata,
+                                                  CustomAuthSession custom, boolean recordAuthEvent, int targetLevel,
+                                                  CognitoAuthenticationContext priorContext) {
         validateSrpPublicValue(aHex);
         String[] serverB = CognitoSrpHelper.generateServerB(user.getSrpVerifier());
         String bHex = serverB[0];
@@ -958,7 +1073,7 @@ final class CognitoAuthFlowHandler {
         SrpSession srp = new SrpSession(pool.getId(), user.getUsername(), client.getClientId(),
                 aHex, bHex, bPublicHex, secretBlockBase64,
                 clientMetadata == null ? Map.of() : clientMetadata, sessionExpiry(client, clock.instant()),
-                recordAuthEvent);
+                recordAuthEvent, targetLevel, priorContext);
         if (custom == null) {
             srpSessions.put(sessionToken, srp);
         } else {
@@ -1012,8 +1127,10 @@ final class CognitoAuthFlowHandler {
             return buildNewPasswordRequiredChallenge(pool, client, user, authEventId);
         }
 
+        CognitoAuthenticationContext context = srp.priorContext() == null ? CognitoAuthenticationContext.of("pwd")
+                : srp.priorContext().withFactor("pwd");
         return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", effectiveMetadata,
-                authEventId);
+                authEventId, context, srp.targetLevel());
     }
 
     private static void validateSrpPublicValue(String aHex) {
@@ -1079,6 +1196,14 @@ final class CognitoAuthFlowHandler {
      */
     private Map<String, Object> handleUserAuth(UserPool pool, UserPoolClient client,
                                                 Map<String, String> params, Map<String, String> clientMetadata) {
+        if ("LITE".equals(pool.getUserPoolTier()) && params.containsKey("TARGET_ACR_VALUES")) {
+            throw new AwsException("FeatureUnavailableInTierException",
+                    "Step-up authentication requires the Essentials tier or higher", 400);
+        }
+        if (params.containsKey("ACCESS_TOKEN") && !params.containsKey("TARGET_ACR_VALUES")) {
+            throw new AwsException("InvalidParameterException",
+                    "TARGET_ACR_VALUES is required with ACCESS_TOKEN", 400);
+        }
         // AWS requires the Essentials tier or higher for USER_AUTH.
         if ("LITE".equals(pool.getUserPoolTier())) {
             throw new AwsException("InvalidParameterException",
@@ -1112,6 +1237,10 @@ final class CognitoAuthFlowHandler {
                     "No USER_AUTH challenge is available for this user", 400);
         }
 
+        if (params.containsKey("TARGET_ACR_VALUES")) {
+            return handleStepUpUserAuth(pool, client, user, params, clientMetadata, preferred, available);
+        }
+
         // AWS answers a preferred challenge the user cannot take, because the sign-in policy leaves it out
         // or the user has not set it up, as it answers none: with the choice of those they can take.
         if (preferred == null || !available.contains(preferred)) {
@@ -1119,6 +1248,101 @@ final class CognitoAuthFlowHandler {
                     Map.of("USERNAME", user.getUsername()));
         }
         return startUserAuthChallenge(pool, client, user, preferred, available, true, params, clientMetadata);
+    }
+
+    private Map<String, Object> handleStepUpUserAuth(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                      Map<String, String> params, Map<String, String> clientMetadata,
+                                                      String preferred, List<String> available) {
+        String requested = params.get("TARGET_ACR_VALUES");
+        if (requested == null || requested.isBlank()) {
+            throw new AwsException("InvalidParameterException", "TARGET_ACR_VALUES is required", 400);
+        }
+        long maxAge = Long.MAX_VALUE;
+        if (params.containsKey("MAX_AGE")) {
+            try {
+                maxAge = Long.parseLong(params.get("MAX_AGE"));
+            } catch (NumberFormatException e) {
+                throw new AwsException("InvalidParameterException", "MAX_AGE must be a non-negative integer", 400);
+            }
+            if (maxAge < 0L) {
+                throw new AwsException("InvalidParameterException", "MAX_AGE must be a non-negative integer", 400);
+            }
+        }
+        CognitoAuthenticationContext prior = null;
+        if (params.containsKey("ACCESS_TOKEN")) {
+            CognitoService.VerifiedStepUpToken token = service.verifyStepUpToken(params.get("ACCESS_TOKEN"), pool,
+                    client, user);
+            if (maxAge != 0L && token.authTime() > 0L
+                    && clock.instant().getEpochSecond() - token.authTime() <= maxAge) {
+                prior = token.context();
+            }
+        }
+        int target = 0;
+        for (String value : requested.trim().split("\\s+")) {
+            int level = CognitoAcrConfiguration.level(pool.getAcrConfiguration(), value);
+            if (level > 0 && stepUpLevelAvailable(pool, user, available, prior, level)) {
+                target = level;
+                break;
+            }
+        }
+        if (target == 0) {
+            throw new AwsException("NotAuthorizedException", "Requested authentication level is unavailable", 400);
+        }
+        if (prior != null && prior.level() >= target) {
+            throw new AwsException("NotAuthorizedException", "User already satisfies the requested level", 400);
+        }
+        List<String> mfa = mfaFactors(pool, user);
+        if (prior != null && prior.methods().contains("pwd")
+                && (target == 4 && mfa.contains("SOFTWARE_TOKEN_MFA")
+                        || target != 4 && (mfa.contains("SMS_MFA") || mfa.contains("EMAIL_OTP")))) {
+            String factor = target == 4 ? "SOFTWARE_TOKEN_MFA"
+                    : mfa.contains("SMS_MFA") ? "SMS_MFA" : "EMAIL_OTP";
+            return startMfaChallenge(pool, client, user, factor, "TokenGeneration_Authentication",
+                    clientMetadata == null ? Map.of() : Map.copyOf(clientMetadata), null, prior);
+        }
+        List<String> choices = stepUpInitialChallenges(available, target, mfa, prior);
+        if (choices.isEmpty()) {
+            throw new AwsException("NotAuthorizedException", "Requested authentication level is unavailable", 400);
+        }
+        if (preferred == null || !choices.contains(preferred)) {
+            return userAuthChallengeResponse(pool, client, user.getUsername(), "SELECT_CHALLENGE", choices,
+                    Map.of("USERNAME", user.getUsername()), true, null, target, prior);
+        }
+        return startUserAuthChallenge(pool, client, user, preferred, choices, true, params, clientMetadata,
+                target, prior);
+    }
+
+    private boolean stepUpLevelAvailable(UserPool pool, CognitoUser user, List<String> available,
+                                         CognitoAuthenticationContext prior, int level) {
+        List<String> mfa = mfaFactors(pool, user);
+        boolean password = available.contains("PASSWORD") || available.contains("PASSWORD_SRP")
+                || (prior != null && prior.methods().contains("pwd"));
+        boolean message = mfa.contains("SMS_MFA") || mfa.contains("EMAIL_OTP");
+        return switch (level) {
+            case 1 -> password;
+            case 2 -> available.contains("SMS_OTP") || available.contains("EMAIL_OTP")
+                    || (prior != null && prior.methods().contains("pwd") && message);
+            case 3 -> available.contains("WEB_AUTHN") || (password && message)
+                    || (prior != null && prior.level() >= 3);
+            case 4 -> password && mfa.contains("SOFTWARE_TOKEN_MFA");
+            default -> false;
+        };
+    }
+
+    private static List<String> stepUpInitialChallenges(List<String> available, int target, List<String> mfa,
+                                                         CognitoAuthenticationContext prior) {
+        boolean passwordNeeded = target == 1 || target == 4
+                || target == 3 && (mfa.contains("SMS_MFA") || mfa.contains("EMAIL_OTP"))
+                || prior != null && (prior.methods().contains("sms") || prior.methods().contains("email_otp"));
+        List<String> choices = new ArrayList<>();
+        for (String challenge : available) {
+            if (passwordNeeded && ("PASSWORD".equals(challenge) || "PASSWORD_SRP".equals(challenge))
+                    || target == 2 && ("SMS_OTP".equals(challenge) || "EMAIL_OTP".equals(challenge))
+                    || target == 3 && "WEB_AUTHN".equals(challenge)) {
+                choices.add(challenge);
+            }
+        }
+        return choices;
     }
 
     /**
@@ -1129,7 +1353,9 @@ final class CognitoAuthFlowHandler {
     private Map<String, Object> handleSelectChallenge(UserPool pool, UserPoolClient client, String session,
                                                         Map<String, String> responses,
                                                         Map<String, String> clientMetadata) {
-        rejectSimulatedUser(consumeUserAuthSession(pool, client, session, "SELECT_CHALLENGE"));
+        UserAuthSession state = consumeUserAuthSession(pool, client, session, "SELECT_CHALLENGE");
+        rejectSimulatedUser(state);
+        requireUserAuthSessionUser(pool, state, responses.get("USERNAME"));
         String username = responses.get("USERNAME");
         String answer = responses.get("ANSWER");
         if (username == null || answer == null) {
@@ -1137,9 +1363,15 @@ final class CognitoAuthFlowHandler {
         }
         validateSecretHash(client, responses, username);
         CognitoUser user = service.adminGetUser(pool.getId(), username);
+        requireUserAuthSessionUser(pool, state, username);
         requireSignInEligible(user);
         List<String> available = allowedUserAuthChallenges(pool, user);
-        return startUserAuthChallenge(pool, client, user, answer, available, false, responses, clientMetadata);
+        if (state.targetLevel() > 0) {
+            available = stepUpInitialChallenges(available, state.targetLevel(), mfaFactors(pool, user),
+                    state.priorContext());
+        }
+        return startUserAuthChallenge(pool, client, user, answer, available, false, responses, clientMetadata,
+                state.targetLevel(), state.priorContext());
     }
 
     /**
@@ -1152,6 +1384,15 @@ final class CognitoAuthFlowHandler {
                                                           String challenge, List<String> available,
                                                           boolean advertiseAvailable,
                                                           Map<String, String> params, Map<String, String> clientMetadata) {
+        return startUserAuthChallenge(pool, client, user, challenge, available, advertiseAvailable, params,
+                clientMetadata, 0, null);
+    }
+
+    private Map<String, Object> startUserAuthChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                          String challenge, List<String> available,
+                                                          boolean advertiseAvailable,
+                                                          Map<String, String> params, Map<String, String> clientMetadata,
+                                                          int targetLevel, CognitoAuthenticationContext priorContext) {
         if (!available.contains(challenge)) {
             throw new AwsException("InvalidParameterException",
                     challenge + " is not an available challenge for this user", 400);
@@ -1159,18 +1400,19 @@ final class CognitoAuthFlowHandler {
         List<String> advertised = advertiseAvailable ? available : null;
         return switch (challenge) {
             case "PASSWORD" -> params.containsKey("PASSWORD")
-                    ? authenticateWithPassword(pool, client, params, clientMetadata, false)
-                    : userAuthChallengeResponse(pool, client, user, "PASSWORD", advertised,
-                            Map.of("USERNAME", user.getUsername()));
+                    ? authenticateWithPassword(pool, client, params, clientMetadata, false, targetLevel, priorContext)
+                    : userAuthChallengeResponse(pool, client, user.getUsername(), "PASSWORD", advertised,
+                            Map.of("USERNAME", user.getUsername()), true, null, targetLevel, priorContext);
             case "PASSWORD_SRP" -> params.containsKey("SRP_A")
-                    ? handleUserSrpAuth(pool, client, params, clientMetadata, false)
-                    : userAuthChallengeResponse(pool, client, user, "PASSWORD_SRP", advertised,
-                            Map.of("USERNAME", user.getUsername()));
+                    ? handleUserSrpAuth(pool, client, params, clientMetadata, false, targetLevel, priorContext)
+                    : userAuthChallengeResponse(pool, client, user.getUsername(), "PASSWORD_SRP", advertised,
+                            Map.of("USERNAME", user.getUsername()), true, null, targetLevel, priorContext);
             case "EMAIL_OTP" -> issueOtpChallenge(pool, client, user, "EMAIL_OTP", "email", "EMAIL",
-                    advertised, clientMetadata);
+                    advertised, clientMetadata, targetLevel, priorContext);
             case "SMS_OTP" -> issueOtpChallenge(pool, client, user, "SMS_OTP", "phone_number", "SMS",
-                    advertised, clientMetadata);
-            case "WEB_AUTHN" -> issueWebAuthnChallenge(pool, client, user, advertised, clientMetadata);
+                    advertised, clientMetadata, targetLevel, priorContext);
+            case "WEB_AUTHN" -> issueWebAuthnChallenge(pool, client, user, advertised, clientMetadata,
+                    targetLevel, priorContext);
             default -> throw new AwsException("InvalidParameterException",
                     challenge + " is not a supported challenge", 400);
         };
@@ -1178,7 +1420,8 @@ final class CognitoAuthFlowHandler {
 
     private Map<String, Object> issueOtpChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
                                                     String challengeName, String attributeName, String deliveryMedium,
-                                                    List<String> available, Map<String, String> clientMetadata) {
+                                                    List<String> available, Map<String, String> clientMetadata,
+                                                    int targetLevel, CognitoAuthenticationContext priorContext) {
         firePreAuthentication(pool, client, user, null, clientMetadata, false);
         VerificationCode.Purpose purpose = "EMAIL_OTP".equals(challengeName)
                 ? VerificationCode.Purpose.EMAIL_OTP : VerificationCode.Purpose.SMS_OTP;
@@ -1187,7 +1430,8 @@ final class CognitoAuthFlowHandler {
         Map<String, String> challengeParams = new HashMap<>(
                 service.issueSignInOtp(pool, client, user, purpose, attributeName, deliveryMedium, customMessage));
         challengeParams.put("USERNAME", user.getUsername());
-        return userAuthChallengeResponse(pool, client, user, challengeName, available, challengeParams);
+        return userAuthChallengeResponse(pool, client, user.getUsername(), challengeName, available,
+                challengeParams, true, null, targetLevel, priorContext);
     }
 
     /**
@@ -1196,7 +1440,8 @@ final class CognitoAuthFlowHandler {
      * user's registered passkeys, and its challenge stays with the session.
      */
     private Map<String, Object> issueWebAuthnChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
-                                                       List<String> available, Map<String, String> clientMetadata) {
+                                                       List<String> available, Map<String, String> clientMetadata,
+                                                       int targetLevel, CognitoAuthenticationContext priorContext) {
         firePreAuthentication(pool, client, user, null, clientMetadata, false);
         byte[] challenge = service.newWebAuthnChallenge();
         String options;
@@ -1213,7 +1458,7 @@ final class CognitoAuthFlowHandler {
         challengeParams.put("CREDENTIAL_REQUEST_OPTIONS", options);
         challengeParams.put("USERNAME", user.getUsername());
         return userAuthChallengeResponse(pool, client, user.getUsername(), "WEB_AUTHN", available, challengeParams,
-                true, challenge);
+                true, challenge, targetLevel, priorContext);
     }
 
     /**
@@ -1240,13 +1485,19 @@ final class CognitoAuthFlowHandler {
         }
         requireSignInEligible(user);
         // For a user whose passkey stands in for MFA, the assertion must verify the user.
-        boolean userVerified = service.verifyWebAuthnSignIn(pool, user.getUsername(), state.webAuthnChallenge(),
+        CognitoService.VerifiedWebAuthnFactor verified = service.verifyWebAuthnSignIn(pool, user.getUsername(),
+                state.webAuthnChallenge(),
                 credential);
         user = service.adminGetUser(pool.getId(), user.getUsername());
-        if (userVerified && passkeySatisfiesMfa(pool, user)) {
-            return authenticationResult(pool, client, user, "TokenGeneration_Authentication", clientMetadata);
+        CognitoAuthenticationContext context = state.priorContext() == null
+                ? CognitoAuthenticationContext.of(verified.method())
+                : state.priorContext().withFactor(verified.method());
+        if (verified.userVerified() && passkeySatisfiesMfa(pool, user)) {
+            return authenticationResult(pool, client, user, "TokenGeneration_Authentication", clientMetadata,
+                    null, false, context);
         }
-        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata);
+        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata,
+                null, context, state.targetLevel());
     }
 
     /** Whether the pool lets a passkey that verified the user stand in for MFA. */
@@ -1266,7 +1517,8 @@ final class CognitoAuthFlowHandler {
 
     private Map<String, Object> handleOtpChallengeResponse(UserPool pool, UserPoolClient client, String challengeName,
                                                              Map<String, String> responses,
-                                                             Map<String, String> clientMetadata) {
+                                                             Map<String, String> clientMetadata,
+                                                             UserAuthSession state) {
         String username = responses.get("USERNAME");
         boolean isEmail = "EMAIL_OTP".equals(challengeName);
         String codeParam = isEmail ? "EMAIL_OTP_CODE" : "SMS_OTP_CODE";
@@ -1276,6 +1528,7 @@ final class CognitoAuthFlowHandler {
         }
         validateSecretHash(client, responses, username);
         CognitoUser user = service.adminGetUser(pool.getId(), username);
+        requireUserAuthSessionUser(pool, state, user.getUsername());
         requireSignInEligible(user);
         service.consumeSignInOtp(pool.getId(), user.getUsername(),
                 isEmail ? VerificationCode.Purpose.EMAIL_OTP : VerificationCode.Purpose.SMS_OTP, code);
@@ -1283,7 +1536,11 @@ final class CognitoAuthFlowHandler {
         if (user.isTemporaryPassword() || "FORCE_CHANGE_PASSWORD".equals(user.getUserStatus())) {
             return buildNewPasswordRequiredChallenge(pool, client, user);
         }
-        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata);
+        String method = isEmail ? "email_otp" : "sms";
+        CognitoAuthenticationContext context = state.priorContext() == null
+                ? CognitoAuthenticationContext.of(method) : state.priorContext().withFactor(method);
+        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata, null,
+                context, state.targetLevel());
     }
 
     /**
@@ -1311,6 +1568,16 @@ final class CognitoAuthFlowHandler {
                                                             String challengeName, List<String> available,
                                                             Map<String, String> challengeParameters,
                                                             boolean userExists, byte[] webAuthnChallenge) {
+        return userAuthChallengeResponse(pool, client, username, challengeName, available, challengeParameters,
+                userExists, webAuthnChallenge, 0, null);
+    }
+
+    private Map<String, Object> userAuthChallengeResponse(UserPool pool, UserPoolClient client, String username,
+                                                            String challengeName, List<String> available,
+                                                            Map<String, String> challengeParameters,
+                                                            boolean userExists, byte[] webAuthnChallenge,
+                                                            int targetLevel,
+                                                            CognitoAuthenticationContext priorContext) {
         String session = userAuthSessionToken(pool.getId(), client.getClientId());
         synchronized (userAuthSessionLock) {
             Instant issuedAt = clock.instant();
@@ -1325,7 +1592,8 @@ final class CognitoAuthFlowHandler {
                 tokens.remove();
             }
             store.put(session, new UserAuthSession(pool.getId(), username, client.getClientId(),
-                    challengeName, sessionExpiry(client, issuedAt), userExists, webAuthnChallenge));
+                    challengeName, sessionExpiry(client, issuedAt), userExists, webAuthnChallenge, targetLevel,
+                    priorContext));
         }
         Map<String, Object> result = new HashMap<>();
         result.put("ChallengeName", challengeName);
@@ -1387,6 +1655,12 @@ final class CognitoAuthFlowHandler {
     private void rejectSimulatedUser(UserAuthSession session) {
         if (!session.userExists()) {
             throw new AwsException("NotAuthorizedException", INCORRECT_CREDENTIALS, 400);
+        }
+    }
+
+    private void requireUserAuthSessionUser(UserPool pool, UserAuthSession session, String username) {
+        if (!isSessionUser(pool, username, session.username())) {
+            throw new AwsException("NotAuthorizedException", "Session does not match user", 400);
         }
     }
 
@@ -1578,7 +1852,8 @@ final class CognitoAuthFlowHandler {
         if (Boolean.TRUE.equals(defineResp.get("issueTokens"))) {
             Map<String, Object> result = new HashMap<>();
             result.put("AuthenticationResult",
-                    issueTokens(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata));
+                    issueTokens(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata,
+                            state.context));
             return result;
         }
 
@@ -1649,7 +1924,8 @@ final class CognitoAuthFlowHandler {
             customAuthSessions.remove(session);
             Map<String, Object> result = new HashMap<>();
             result.put("AuthenticationResult",
-                    issueTokens(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata));
+                    issueTokens(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata,
+                            state.context));
             return result;
         }
 
@@ -1679,6 +1955,7 @@ final class CognitoAuthFlowHandler {
         requireCustomSession(pool, client, session, "PASSWORD_VERIFIER");
         if (state.srpSession != null) {
             CognitoUser user = verifySrpProof(pool, client, state.srpSession, responses);
+            state.context = CognitoAuthenticationContext.of("pwd");
             consumeCustomSession(session, state);
             state.history.get(state.history.size() - 1).put("challengeResult", true);
             return continueCustomSrpAuth(pool, client, user, session, state, clientMetadata);
@@ -1707,6 +1984,7 @@ final class CognitoAuthFlowHandler {
             customAuthSessions.remove(session);
             throw new AwsException("NotAuthorizedException", "Incorrect username or password", 400);
         }
+        state.context = CognitoAuthenticationContext.of("pwd");
 
         Map<String, Object> defineResp = defineAuthChallenge(pool, client, user, state);
         if (Boolean.TRUE.equals(defineResp.get("failAuthentication"))) {
@@ -1715,7 +1993,8 @@ final class CognitoAuthFlowHandler {
         }
         if (Boolean.TRUE.equals(defineResp.get("issueTokens"))) {
             customAuthSessions.remove(session);
-            return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata);
+            return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata,
+                    null, state.context);
         }
 
         String nextChallenge = (String) defineResp.getOrDefault("challengeName", "CUSTOM_CHALLENGE");
@@ -1783,7 +2062,8 @@ final class CognitoAuthFlowHandler {
         }
         boolean passwordChange = user.isTemporaryPassword() || "FORCE_CHANGE_PASSWORD".equals(user.getUserStatus());
         if (!passwordChange && Boolean.TRUE.equals(decision.get("issueTokens"))) {
-            return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata);
+            return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", state.clientMetadata,
+                    null, state.context);
         }
         String challengeName = passwordChange ? "NEW_PASSWORD_REQUIRED"
                 : (String) decision.getOrDefault("challengeName", "CUSTOM_CHALLENGE");
@@ -2445,26 +2725,58 @@ final class CognitoAuthFlowHandler {
     private Map<String, Object> completePrimaryAuth(UserPool pool, UserPoolClient client, CognitoUser user,
                                                      String triggerSource, Map<String, String> clientMetadata,
                                                      String authEventId) {
+        return completePrimaryAuth(pool, client, user, triggerSource, clientMetadata, authEventId, null);
+    }
+
+    private Map<String, Object> completePrimaryAuth(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                     String triggerSource, Map<String, String> clientMetadata,
+                                                     String authEventId, CognitoAuthenticationContext context) {
+        return completePrimaryAuth(pool, client, user, triggerSource, clientMetadata, authEventId, context, 0);
+    }
+
+    private Map<String, Object> completePrimaryAuth(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                     String triggerSource, Map<String, String> clientMetadata,
+                                                     String authEventId, CognitoAuthenticationContext context,
+                                                     int targetLevel) {
+        if (targetLevel > 0 && context != null) {
+            if (context.level() < targetLevel) {
+                List<String> factors = mfaFactors(pool, user);
+                String needed = targetLevel == 4 ? "SOFTWARE_TOKEN_MFA" : null;
+                if (needed == null && targetLevel >= 2) {
+                    needed = factors.contains("SMS_MFA") ? "SMS_MFA"
+                            : factors.contains("EMAIL_OTP") ? "EMAIL_OTP" : null;
+                }
+                if (needed != null && factors.contains(needed)) {
+                    return startMfaChallenge(pool, client, user, needed, triggerSource,
+                            clientMetadata == null ? Map.of() : Map.copyOf(clientMetadata), authEventId, context);
+                }
+                throw new AwsException("NotAuthorizedException", "Requested authentication level is unavailable", 400);
+            }
+        }
         String mode = pool.getMfaConfiguration();
         if (!"ON".equals(mode) && !"OPTIONAL".equals(mode)) {
-            return authenticationResult(pool, client, user, triggerSource, clientMetadata, authEventId, false);
+            return authenticationResult(pool, client, user, triggerSource, clientMetadata, authEventId, false,
+                    context);
         }
         Map<String, String> metadata = clientMetadata == null ? Map.of() : Map.copyOf(clientMetadata);
         List<String> factors = mfaFactors(pool, user);
         if (factors.isEmpty()) {
             if ("ON".equals(mode) && Boolean.TRUE.equals(pool.getSoftwareTokenMfaEnabled())) {
-                return totpChallenge(pool, client, user, TotpPhase.SETUP, triggerSource, metadata, authEventId);
+                return totpChallenge(pool, client, user, TotpPhase.SETUP, triggerSource, metadata, authEventId,
+                        context);
             }
-            return authenticationResult(pool, client, user, triggerSource, clientMetadata, authEventId, false);
+            return authenticationResult(pool, client, user, triggerSource, clientMetadata, authEventId, false,
+                    context);
         }
         String preferred = CognitoService.preferredMfaSetting(pool, user);
         if (preferred != null && factors.contains(preferred)) {
-            return startMfaChallenge(pool, client, user, preferred, triggerSource, metadata, authEventId);
+            return startMfaChallenge(pool, client, user, preferred, triggerSource, metadata, authEventId, context);
         }
         if (factors.size() == 1) {
-            return startMfaChallenge(pool, client, user, factors.get(0), triggerSource, metadata, authEventId);
+            return startMfaChallenge(pool, client, user, factors.get(0), triggerSource, metadata, authEventId,
+                    context);
         }
-        return selectMfaTypeChallenge(pool, client, user, factors, triggerSource, metadata, authEventId);
+        return selectMfaTypeChallenge(pool, client, user, factors, triggerSource, metadata, authEventId, context);
     }
 
     /**
@@ -2530,9 +2842,11 @@ final class CognitoAuthFlowHandler {
 
     private Map<String, Object> startMfaChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
                                                   String factor, String triggerSource,
-                                                  Map<String, String> metadata, String authEventId) {
+                                                  Map<String, String> metadata, String authEventId,
+                                                  CognitoAuthenticationContext context) {
         if ("SOFTWARE_TOKEN_MFA".equals(factor)) {
-            return totpChallenge(pool, client, user, TotpPhase.CODE_REQUIRED, triggerSource, metadata, authEventId);
+            return totpChallenge(pool, client, user, TotpPhase.CODE_REQUIRED, triggerSource, metadata, authEventId,
+                    context);
         }
         boolean sms = "SMS_MFA".equals(factor);
         Map<String, Object> customMessage = customEmailSenderTakesOver(pool, sms ? "SMS" : "EMAIL") ? Map.of()
@@ -2544,14 +2858,85 @@ final class CognitoAuthFlowHandler {
         Map<String, Object> result = new HashMap<>();
         result.put("ChallengeName", factor);
         result.put("Session", issueMfaSession(pool, client, user, factor, List.of(), triggerSource, metadata,
-                authEventId));
+                authEventId, context));
         result.put("ChallengeParameters", parameters);
         return result;
     }
 
+    Map<String, Object> startManagedLoginStepUp(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                 CognitoAuthenticationContext context, int targetLevel) {
+        if (context == null || !context.methods().contains("pwd")) {
+            throw new AwsException("NotAuthorizedException", "Password authentication is required", 400);
+        }
+        List<String> factors = mfaFactors(pool, user);
+        String factor = targetLevel == 4 ? "SOFTWARE_TOKEN_MFA"
+                : factors.contains("SMS_MFA") ? "SMS_MFA"
+                        : factors.contains("EMAIL_OTP") ? "EMAIL_OTP" : null;
+        if (factor == null || !factors.contains(factor)) {
+            throw new AwsException("NotAuthorizedException", "Requested authentication level is unavailable", 400);
+        }
+        return startMfaChallenge(pool, client, user, factor, "TokenGeneration_HostedAuth", Map.of(), null, context);
+    }
+
+    CognitoAuthenticationContext completeManagedLoginStepUp(UserPool pool, UserPoolClient client,
+                                                             String username, String challengeName,
+                                                             String session, String code) {
+        if (!"SOFTWARE_TOKEN_MFA".equals(challengeName) && !"SMS_MFA".equals(challengeName)
+                && !"EMAIL_OTP".equals(challengeName)) {
+            throw new AwsException("InvalidParameterException", "Unsupported MFA challenge", 400);
+        }
+        if ("SOFTWARE_TOKEN_MFA".equals(challengeName)) {
+            TotpSession state = requireTotpSession(session, TotpPhase.CODE_REQUIRED);
+            if (!pool.getId().equals(state.userPoolId()) || !client.getClientId().equals(state.clientId())
+                    || !isSessionUser(pool, username, state.username()) || state.context() == null
+                    || !state.context().methods().contains("pwd")) {
+                throw new AwsException("NotAuthorizedException", "Session is not a managed login step-up", 400);
+            }
+            CognitoUser user = service.adminGetUser(pool.getId(), username);
+            requireSignInEligible(user);
+            synchronized (state) {
+                OptionalLong step = state.secret().equals(user.getSoftwareTokenMfaSecret())
+                        ? CognitoTotp.matchingStep(state.secret(), code, clock.instant()) : OptionalLong.empty();
+                if (step.isEmpty()) {
+                    countFailedTotpAttempt(session, state);
+                    throw new AwsException("CodeMismatchException",
+                            "Invalid verification code provided, please try again.", 400);
+                }
+                if (!service.consumeSoftwareTokenStep(pool.getId(), user.getUsername(), step.getAsLong())) {
+                    countFailedTotpAttempt(session, state);
+                    throw new AwsException("ExpiredCodeException", "Your software token has already been used once.",
+                            400);
+                }
+                if (!totpSessions.remove(session, state)) {
+                    throw new AwsException("NotAuthorizedException", "Session not found", 400);
+                }
+            }
+            return state.context().withFactor("otp");
+        }
+        MfaSession state = requireMfaSession(pool, client, session, challengeName,
+                Map.of("USERNAME", username));
+        if (state.context() == null || !state.context().methods().contains("pwd")) {
+            throw new AwsException("NotAuthorizedException", "Session is not a managed login step-up", 400);
+        }
+        if (code == null) {
+            throw new AwsException("InvalidParameterException", "Verification code is required", 400);
+        }
+        boolean sms = "SMS_MFA".equals(challengeName);
+        CognitoUser user = service.adminGetUser(pool.getId(), username);
+        requireSignInEligible(user);
+        service.consumeSignInOtp(pool.getId(), user.getUsername(),
+                sms ? VerificationCode.Purpose.SMS_MFA : VerificationCode.Purpose.EMAIL_MFA, code);
+        if (!mfaSessions.remove(session, state)) {
+            throw new AwsException("NotAuthorizedException", "Session not found", 400);
+        }
+        service.markAttributeVerified(pool.getId(), user.getUsername(), sms ? "phone_number" : "email");
+        return state.context().withFactor(sms ? "sms" : "email_otp");
+    }
+
     private Map<String, Object> selectMfaTypeChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
                                                        List<String> factors, String triggerSource,
-                                                       Map<String, String> metadata, String authEventId) {
+                                                       Map<String, String> metadata, String authEventId,
+                                                       CognitoAuthenticationContext context) {
         Map<String, String> parameters = new HashMap<>();
         parameters.put("USERNAME", user.getUsername());
         try {
@@ -2562,20 +2947,20 @@ final class CognitoAuthFlowHandler {
         Map<String, Object> result = new HashMap<>();
         result.put("ChallengeName", "SELECT_MFA_TYPE");
         result.put("Session", issueMfaSession(pool, client, user, "SELECT_MFA_TYPE", factors, triggerSource,
-                metadata, authEventId));
+                metadata, authEventId, context));
         result.put("ChallengeParameters", parameters);
         return result;
     }
 
     private Map<String, Object> totpChallenge(UserPool pool, UserPoolClient client, CognitoUser user,
                                               TotpPhase phase, String triggerSource, Map<String, String> metadata,
-                                              String authEventId) {
+                                              String authEventId, CognitoAuthenticationContext context) {
         String challengeName = phase == TotpPhase.SETUP ? "MFA_SETUP" : "SOFTWARE_TOKEN_MFA";
         Map<String, Object> result = new HashMap<>();
         result.put("ChallengeName", challengeName);
         result.put("Session", issueTotpSession(pool.getId(), user.getUsername(), client.getClientId(),
                 phase, metadata, triggerSource, sessionExpiry(client, clock.instant()),
-                user.getSoftwareTokenMfaSecret(), authEventId));
+                user.getSoftwareTokenMfaSecret(), authEventId, context));
         Map<String, String> parameters = new HashMap<>();
         if (phase == TotpPhase.SETUP) {
             parameters.put("USERNAME", user.getUsername());
@@ -2593,11 +2978,12 @@ final class CognitoAuthFlowHandler {
 
     private String issueMfaSession(UserPool pool, UserPoolClient client, CognitoUser user, String challengeName,
                                    List<String> choices, String triggerSource, Map<String, String> metadata,
-                                   String authEventId) {
+                                   String authEventId, CognitoAuthenticationContext context) {
         purgeExpired(mfaSessions, MfaSession::expiresAt);
         String token = buildSessionToken(pool.getId(), user.getUsername(), client.getClientId());
         mfaSessions.put(token, new MfaSession(pool.getId(), user.getUsername(), client.getClientId(), challengeName,
-                List.copyOf(choices), metadata, triggerSource, sessionExpiry(client, clock.instant()), authEventId));
+                List.copyOf(choices), metadata, triggerSource, sessionExpiry(client, clock.instant()), authEventId,
+                context));
         return token;
     }
 
@@ -2649,7 +3035,10 @@ final class CognitoAuthFlowHandler {
         user = service.adminGetUser(pool.getId(), user.getUsername());
         Map<String, String> metadata = clientMetadata != null && !clientMetadata.isEmpty()
                 ? clientMetadata : state.clientMetadata();
-        return authenticationResult(pool, client, user, state.triggerSource(), metadata, state.authEventId(), true);
+        CognitoAuthenticationContext context = state.context() == null ? null
+                : state.context().withFactor(sms ? "sms" : "email_otp");
+        return authenticationResult(pool, client, user, state.triggerSource(), metadata, state.authEventId(), true,
+                context);
     }
 
     /** Answers SELECT_MFA_TYPE: {@code ANSWER} names one of {@code MFAS_CAN_CHOOSE}, whose challenge follows. */
@@ -2672,7 +3061,8 @@ final class CognitoAuthFlowHandler {
         requireSignInEligible(user);
         Map<String, String> metadata = clientMetadata != null && !clientMetadata.isEmpty()
                 ? Map.copyOf(clientMetadata) : state.clientMetadata();
-        return startMfaChallenge(pool, client, user, answer, state.triggerSource(), metadata, state.authEventId());
+        return startMfaChallenge(pool, client, user, answer, state.triggerSource(), metadata, state.authEventId(),
+                state.context());
     }
 
     private Map<String, Object> authenticationResult(UserPool pool, UserPoolClient client, CognitoUser user,
@@ -2684,18 +3074,32 @@ final class CognitoAuthFlowHandler {
     private Map<String, Object> authenticationResult(UserPool pool, UserPoolClient client, CognitoUser user,
                                                       String triggerSource, Map<String, String> clientMetadata,
                                                       String authEventId, boolean mfaVerified) {
+        return authenticationResult(pool, client, user, triggerSource, clientMetadata, authEventId, mfaVerified,
+                null);
+    }
+
+    private Map<String, Object> authenticationResult(UserPool pool, UserPoolClient client, CognitoUser user,
+                                                      String triggerSource, Map<String, String> clientMetadata,
+                                                      String authEventId, boolean mfaVerified,
+                                                      CognitoAuthenticationContext context) {
         Map<String, Object> result = new HashMap<>();
-        result.put("AuthenticationResult", issueTokens(pool, client, user, triggerSource, clientMetadata));
+        result.put("AuthenticationResult", issueTokens(pool, client, user, triggerSource, clientMetadata, context));
         service.completeSignInEvent(pool.getId(), user, authEventId, mfaVerified);
         return result;
     }
 
     private Map<String, Object> issueTokens(UserPool pool, UserPoolClient client, CognitoUser user,
                                              String triggerSource, Map<String, String> clientMetadata) {
+        return issueTokens(pool, client, user, triggerSource, clientMetadata, null);
+    }
+
+    private Map<String, Object> issueTokens(UserPool pool, UserPoolClient client, CognitoUser user,
+                                             String triggerSource, Map<String, String> clientMetadata,
+                                             CognitoAuthenticationContext context) {
         firePostAuthentication(pool, client, user, clientMetadata, false);
         CognitoService.ClaimsOverride override = firePreTokenGeneration(pool, client, user, clientMetadata, triggerSource,
                 List.of());
-        return service.generateAuthResult(user, pool, client, override);
+        return service.generateAuthResult(user, pool, client, override, context);
     }
 
     /** {@code scopes} are those of the grant being refreshed, or null for a sign-in through the API. */

@@ -52,6 +52,7 @@ public class UserPool {
     private Map<String, Object> accountRecoverySetting = new HashMap<>();
     private Map<String, Object> userAttributeUpdateSettings = new HashMap<>();
     private String userPoolTier = "ESSENTIALS";
+    private Map<String, Map<String, String>> acrConfiguration = new HashMap<>();
 
     private String clientIdOverride = null;
     private String clientSecretOverride = null;
@@ -191,6 +192,11 @@ public class UserPool {
 
     public String getUserPoolTier() { return userPoolTier; }
     public void setUserPoolTier(String userPoolTier) { this.userPoolTier = userPoolTier; }
+
+    public Map<String, Map<String, String>> getAcrConfiguration() { return acrConfiguration; }
+    public void setAcrConfiguration(Map<String, Map<String, String>> acrConfiguration) {
+        this.acrConfiguration = acrConfiguration == null ? new HashMap<>() : new HashMap<>(acrConfiguration);
+    }
 
     public String getClientIdOverride() { return clientIdOverride; }
     public void setClientIdOverride(String clientIdOverride) { this.clientIdOverride = clientIdOverride;}
