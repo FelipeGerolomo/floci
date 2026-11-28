@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
+import static io.floci.aws.services.cognito.CognitoCustomDomainFixtures.jwtPayload;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoAction;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoJson;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.latestSms;
@@ -193,6 +194,9 @@ class CognitoMessageMfaIntegrationTest {
         JsonNode signedIn = cognitoJson("RespondToAuthChallenge", respond(clientId, "SMS_MFA", challenge, user,
                 "SMS_MFA_CODE", CognitoCodes.sixDigitCode(latestSms(user.phone()))));
         assertFalse(signedIn.path("AuthenticationResult").path("AccessToken").asText().isEmpty());
+        JsonNode claims = jwtPayload(signedIn.path("AuthenticationResult").path("AccessToken").asText());
+        assertEquals("urn:cognito:loa:3", claims.path("acr").asText());
+        assertEquals("[\"pwd\",\"sms\",\"mfa\"]", claims.path("amr").toString());
     }
 
     @Test
@@ -241,6 +245,9 @@ class CognitoMessageMfaIntegrationTest {
         JsonNode signedIn = cognitoJson("RespondToAuthChallenge", respond(clientId, "EMAIL_OTP", challenge, user,
                 "EMAIL_OTP_CODE", CognitoCodes.emailSignInCode(body)));
         assertFalse(signedIn.path("AuthenticationResult").path("AccessToken").asText().isEmpty());
+        JsonNode claims = jwtPayload(signedIn.path("AuthenticationResult").path("AccessToken").asText());
+        assertEquals("urn:cognito:loa:2", claims.path("acr").asText());
+        assertEquals("[\"email_otp\"]", claims.path("amr").toString());
     }
 
     @Test

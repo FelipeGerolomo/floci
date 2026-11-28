@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 
+import static io.floci.aws.services.cognito.CognitoCustomDomainFixtures.jwtPayload;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoAction;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoJson;
 import static org.hamcrest.Matchers.equalTo;
@@ -86,6 +87,12 @@ class CognitoTotpMfaIntegrationTest {
                  "ChallengeResponses":{"USERNAME":"totp-user","SOFTWARE_TOKEN_MFA_CODE":"%s"}}
                 """.formatted(clientId, later.path("Session").asText(), code));
         assertFalse(signedIn.path("AuthenticationResult").path("AccessToken").asText().isEmpty());
+        JsonNode accessClaims = jwtPayload(signedIn.path("AuthenticationResult").path("AccessToken").asText());
+        JsonNode idClaims = jwtPayload(signedIn.path("AuthenticationResult").path("IdToken").asText());
+        assertEquals("urn:cognito:loa:4", accessClaims.path("acr").asText());
+        assertEquals("urn:cognito:loa:4", idClaims.path("acr").asText());
+        assertEquals("[\"pwd\",\"otp\",\"mfa\"]", accessClaims.path("amr").toString());
+        assertEquals(accessClaims.path("amr"), idClaims.path("amr"));
 
         String replay = """
                 {"ClientId":"%s","ChallengeName":"SOFTWARE_TOKEN_MFA","Session":"%s",
