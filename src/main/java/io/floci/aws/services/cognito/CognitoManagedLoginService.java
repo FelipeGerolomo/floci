@@ -1,6 +1,7 @@
 package io.floci.aws.services.cognito;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.services.cognito.model.CognitoAuthenticationContext;
 import io.floci.aws.services.cognito.model.CognitoAuthorizationCode;
 import io.floci.aws.services.cognito.model.CognitoManagedLoginSession;
 import io.floci.aws.services.cognito.model.CognitoUser;
@@ -13,7 +14,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Managed login for a pool's own users: signs a user in with their password or an emailed code, keeps
@@ -28,13 +31,19 @@ public class CognitoManagedLoginService {
     /** How long AWS keeps a managed login session. */
     static final Duration SESSION_LIFETIME = Duration.ofHours(1);
     /** The first factors of choice-based sign-in that the sign-in page offers, in the order it lists them. */
-    private static final List<String> CHOICE_BASED_FACTORS = List.of("PASSWORD", "EMAIL_OTP");
+    private static final List<String> CHOICE_BASED_FACTORS = List.of("PASSWORD", "EMAIL_OTP", "SMS_OTP", "WEB_AUTHN");
 
     private static final Logger LOG = Logger.getLogger(CognitoManagedLoginService.class);
 
     private final CognitoService cognitoService;
     private final CognitoFederationStateStore stateStore;
     private final Clock clock;
+    private final ConcurrentHashMap<String, PendingStepUp> pendingStepUps = new ConcurrentHashMap<>();
+
+    public record StepUpChallenge(String name, String session, String username) {}
+
+    private record PendingStepUp(String browserSessionId, String clientId, String username, String challengeName,
+                                 int targetLevel, Instant expiresAt) {}
 
     @Inject
     public CognitoManagedLoginService(CognitoService cognitoService, CognitoFederationStateStore stateStore,
@@ -51,7 +60,8 @@ public class CognitoManagedLoginService {
      * @throws AwsException when the user cannot sign in, with the reason in its message
      */
     public String signIn(UserPoolClient client, String username, String password) {
-        return openSession(client, cognitoService.authenticateManagedLogin(client, username, password));
+        return openSession(client, cognitoService.authenticateManagedLogin(client, username, password),
+                CognitoAuthenticationContext.of("pwd"));
     }
 
     /**
@@ -62,7 +72,7 @@ public class CognitoManagedLoginService {
      */
     public List<String> choiceBasedFactors(UserPoolClient client) {
         List<String> allowed = cognitoService.managedLoginFirstFactors(client);
-        if (!allowed.contains("EMAIL_OTP")) {
+        if (!allowed.contains("EMAIL_OTP") && !allowed.contains("SMS_OTP") && !allowed.contains("WEB_AUTHN")) {
             return List.of();
         }
         return CHOICE_BASED_FACTORS.stream().filter(allowed::contains).toList();
@@ -79,6 +89,10 @@ public class CognitoManagedLoginService {
         return cognitoService.startManagedLoginEmailOtp(client, username);
     }
 
+    public String sendSignInCode(UserPoolClient client, String username, String challenge) {
+        return cognitoService.startManagedLoginOtp(client, username, challenge);
+    }
+
     /**
      * Signs the user of a USER_AUTH EMAIL_OTP session in with the code they were sent, and opens a
      * session for them. Only a wrong or expired code ({@code CodeMismatchException} or
@@ -89,13 +103,34 @@ public class CognitoManagedLoginService {
      * @throws AwsException when the code is wrong or the user cannot sign in, with the reason in its message
      */
     public String signInWithEmailCode(UserPoolClient client, String userAuthSession, String code) {
-        return openSession(client, cognitoService.completeManagedLoginEmailOtp(client, userAuthSession, code));
+        return openSession(client, cognitoService.completeManagedLoginEmailOtp(client, userAuthSession, code),
+                CognitoAuthenticationContext.of("email_otp"));
     }
 
-    private String openSession(UserPoolClient client, CognitoUser user) {
+    public String signInWithCode(UserPoolClient client, String userAuthSession, String code, String challenge) {
+        return openSession(client, cognitoService.completeManagedLoginOtp(client, userAuthSession, code, challenge),
+                CognitoAuthenticationContext.of("SMS_OTP".equals(challenge) ? "sms" : "email_otp"));
+    }
+
+    public record PasskeyChallenge(String session, String options) {}
+
+    public PasskeyChallenge startPasskey(UserPoolClient client, String username) {
+        Map<String, Object> challenge = cognitoService.startManagedLoginWebAuthn(client, username);
+        Map<?, ?> parameters = (Map<?, ?>) challenge.get("ChallengeParameters");
+        return new PasskeyChallenge((String) challenge.get("Session"),
+                (String) parameters.get("CREDENTIAL_REQUEST_OPTIONS"));
+    }
+
+    public String signInWithPasskey(UserPoolClient client, String session, String credential) {
+        CognitoAuthFlowHandler.ManagedWebAuthnResult verified = cognitoService.completeManagedLoginWebAuthn(client,
+                session, credential);
+        return openSession(client, verified.user(), CognitoAuthenticationContext.of(verified.method()));
+    }
+
+    private String openSession(UserPoolClient client, CognitoUser user, CognitoAuthenticationContext context) {
         Instant signedInAt = clock.instant();
         return stateStore.putSession(new CognitoManagedLoginSession(
-                client.getUserPoolId(), user.getUsername(), signedInAt, signedInAt.plus(SESSION_LIFETIME)));
+                client.getUserPoolId(), user.getUsername(), signedInAt, signedInAt.plus(SESSION_LIFETIME), context));
     }
 
     /**
@@ -109,19 +144,116 @@ public class CognitoManagedLoginService {
      */
     public Optional<String> issueAuthorizationCode(String sessionId, UserPoolClient client, String redirectUri,
                                                    List<String> grantedScopes, String nonce, String codeChallenge) {
-        Optional<CognitoManagedLoginSession> session = stateStore.findSession(sessionId)
-                .filter(candidate -> candidate.userPoolId().equals(client.getUserPoolId()));
+        Optional<CognitoManagedLoginSession> session = currentSession(sessionId, client);
         if (session.isEmpty()) {
-            return Optional.empty();
-        }
-        if (!canStillSignIn(session.get())) {
-            stateStore.deleteSession(sessionId);
             return Optional.empty();
         }
         CognitoAuthorizationCode code = new CognitoAuthorizationCode(client.getUserPoolId(), client.getClientId(),
                 session.get().username(), redirectUri, grantedScopes, nonce, codeChallenge,
-                session.get().authTime(), clock.instant().plus(AUTHORIZATION_CODE_LIFETIME));
+                session.get().authTime(), clock.instant().plus(AUTHORIZATION_CODE_LIFETIME), session.get().context());
         return Optional.of(stateStore.putAuthorizationCode(code));
+    }
+
+    public boolean sessionMeets(String sessionId, UserPoolClient client, int targetLevel, long maxAgeSeconds,
+                                boolean freshlyAuthenticated) {
+        Optional<CognitoManagedLoginSession> session = currentSession(sessionId, client);
+        if (session.isEmpty()) {
+            return false;
+        }
+        CognitoManagedLoginSession authenticated = session.get();
+        if (targetLevel > 0 && (authenticated.context() == null
+                || authenticated.context().level() < targetLevel)) {
+            return false;
+        }
+        return freshlyAuthenticated || maxAgeSeconds == Long.MAX_VALUE
+                || maxAgeSeconds > 0L && clock.instant().getEpochSecond()
+                        - authenticated.authTime().getEpochSecond() <= maxAgeSeconds;
+    }
+
+    public Optional<StepUpChallenge> startStepUp(String sessionId, UserPoolClient client, int targetLevel) {
+        pendingStepUps.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(clock.instant()));
+        Optional<CognitoManagedLoginSession> session = currentSession(sessionId, client);
+        if (session.isEmpty() || session.get().context() == null
+                || session.get().context().level() >= targetLevel) {
+            return Optional.empty();
+        }
+        CognitoManagedLoginSession current = session.get();
+        CognitoUser user = cognitoService.adminGetUser(client.getUserPoolId(), current.username());
+        Map<String, Object> challenge = cognitoService.startManagedLoginStepUp(client, user, current.context(),
+                targetLevel);
+        String challengeSession = (String) challenge.get("Session");
+        pendingStepUps.put(challengeSession, new PendingStepUp(sessionId, client.getClientId(), current.username(),
+                (String) challenge.get("ChallengeName"), targetLevel,
+                clock.instant().plus(Duration.ofMinutes(client.getAuthSessionValidity()))));
+        return Optional.of(new StepUpChallenge((String) challenge.get("ChallengeName"), challengeSession,
+                current.username()));
+    }
+
+    public boolean needsPasswordStepUp(String sessionId, UserPoolClient client, int targetLevel) {
+        return currentSession(sessionId, client).filter(session -> session.context() != null
+                && session.context().level() < targetLevel
+                && !session.context().methods().contains("pwd")
+                && (session.context().methods().contains("sms")
+                        || session.context().methods().contains("email_otp"))).isPresent();
+    }
+
+    public void completePasswordStepUp(String sessionId, UserPoolClient client, String password) {
+        if (password == null || password.isEmpty()) {
+            throw new AwsException("InvalidParameterException", "Password is required", 400);
+        }
+        CognitoManagedLoginSession current = currentSession(sessionId, client)
+                .orElseThrow(() -> new AwsException("NotAuthorizedException", "Step-up session is invalid", 400));
+        if (current.context() == null || current.context().methods().contains("pwd")) {
+            throw new AwsException("NotAuthorizedException", "Step-up session is invalid", 400);
+        }
+        CognitoUser user = cognitoService.authenticateManagedLogin(client, current.username(), password);
+        if (!user.getUsername().equals(current.username())) {
+            throw new AwsException("NotAuthorizedException", "Step-up session does not match user", 400);
+        }
+        CognitoManagedLoginSession updated = new CognitoManagedLoginSession(client.getUserPoolId(),
+                current.username(), clock.instant(), current.expiresAt(), current.context().withFactor("pwd"));
+        if (!stateStore.replaceSession(sessionId, current, updated)) {
+            throw new AwsException("NotAuthorizedException", "Step-up session is invalid", 400);
+        }
+    }
+
+    public boolean completeStepUp(String browserSessionId, UserPoolClient client, String challengeSession,
+                                  String challengeName, String code) {
+        PendingStepUp pending = pendingStepUps.get(challengeSession);
+        Optional<CognitoManagedLoginSession> current = currentSession(browserSessionId, client);
+        if (pending == null || current.isEmpty() || !pending.browserSessionId().equals(browserSessionId)
+                || !pending.clientId().equals(client.getClientId())
+                || !pending.username().equals(current.get().username())
+                || !pending.expiresAt().isAfter(clock.instant())) {
+            throw new AwsException("NotAuthorizedException", "Step-up session is invalid", 400);
+        }
+        if (!pending.challengeName().equals(challengeName)) {
+            throw new AwsException("NotAuthorizedException", "Step-up challenge is invalid", 400);
+        }
+        CognitoAuthenticationContext context = cognitoService.completeManagedLoginStepUp(client,
+                current.get().username(), challengeName, challengeSession, code);
+        if (context.level() < pending.targetLevel()) {
+            throw new AwsException("NotAuthorizedException", "Requested authentication level is unavailable", 400);
+        }
+        if (!pendingStepUps.remove(challengeSession, pending)) {
+            throw new AwsException("NotAuthorizedException", "Step-up session is invalid", 400);
+        }
+        CognitoManagedLoginSession upgraded = new CognitoManagedLoginSession(client.getUserPoolId(),
+                current.get().username(), clock.instant(), current.get().expiresAt(), context);
+        if (!stateStore.replaceSession(browserSessionId, current.get(), upgraded)) {
+            throw new AwsException("NotAuthorizedException", "Step-up session is invalid", 400);
+        }
+        return true;
+    }
+
+    private Optional<CognitoManagedLoginSession> currentSession(String sessionId, UserPoolClient client) {
+        Optional<CognitoManagedLoginSession> session = stateStore.findSession(sessionId)
+                .filter(candidate -> candidate.userPoolId().equals(client.getUserPoolId()));
+        if (session.isPresent() && !canStillSignIn(session.get())) {
+            stateStore.deleteSession(sessionId);
+            return Optional.empty();
+        }
+        return session;
     }
 
     /**

@@ -2,10 +2,12 @@ package io.floci.aws.services.cognito;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.services.cognito.model.CognitoAuthenticationContext;
 import io.floci.aws.services.cognito.model.CognitoAuthorizationCode;
 import io.floci.aws.services.cognito.model.CognitoAuthorizationTransaction;
 import io.floci.aws.services.cognito.model.CognitoUser;
 import io.floci.aws.services.cognito.model.IdentityProvider;
+import io.floci.aws.services.cognito.model.UserPool;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
@@ -15,9 +17,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @ApplicationScoped
 public class CognitoFederationService {
@@ -25,6 +29,8 @@ public class CognitoFederationService {
     private static final Duration TRANSACTION_LIFETIME = Duration.ofMinutes(5);
     private static final Duration AUTHORIZATION_CODE_LIFETIME = Duration.ofMinutes(5);
     private static final String OIDC_PROVIDER_TYPE = "OIDC";
+    private static final Set<String> RECOGNIZED_AMR = Set.of("pwd", "otp", "sms", "email_otp", "swk", "hwk",
+            "mfa", "fed");
 
     private final CognitoService cognitoService;
     private final CognitoFederationStateStore stateStore;
@@ -57,6 +63,14 @@ public class CognitoFederationService {
     public String beginAuthorization(String userPoolId, String clientId, String redirectUri,
                                      List<String> requestedScopes, List<String> grantedScopes, String nonce,
                                      String providerName, String relyingPartyState, String codeChallenge) {
+        return beginAuthorization(userPoolId, clientId, redirectUri, requestedScopes, grantedScopes, nonce,
+                providerName, relyingPartyState, codeChallenge, null, null);
+    }
+
+    public String beginAuthorization(String userPoolId, String clientId, String redirectUri,
+                                     List<String> requestedScopes, List<String> grantedScopes, String nonce,
+                                     String providerName, String relyingPartyState, String codeChallenge,
+                                     String acrValues, String maxAge) {
         IdentityProvider provider = federationProvider(userPoolId, providerName);
         String authorizeEndpoint = requiredProviderDetail(provider, "authorize_url", "authorize endpoint");
         String providerClientId = requiredProviderDetail(provider, "client_id", "client_id");
@@ -75,6 +89,23 @@ public class CognitoFederationService {
         parameters.put("state", state);
         if (nonce != null && !nonce.isBlank()) {
             parameters.put("nonce", nonce);
+        }
+        if (acrValues != null && !"LITE".equals(cognitoService.describeUserPool(userPoolId).getUserPoolTier())) {
+            UserPool pool = cognitoService.describeUserPool(userPoolId);
+            List<String> mapped = new ArrayList<>();
+            for (String value : acrValues.trim().split("\\s+")) {
+                int level = CognitoAcrConfiguration.level(pool.getAcrConfiguration(), value);
+                String idpValue = provider.getAcrMapping().get("Level" + level);
+                if (idpValue != null) {
+                    mapped.add(idpValue);
+                }
+            }
+            if (!mapped.isEmpty()) {
+                parameters.put("acr_values", String.join(" ", mapped));
+            }
+        }
+        if (maxAge != null) {
+            parameters.put("max_age", maxAge);
         }
         return appendQuery(authorizeEndpoint, parameters);
     }
@@ -96,11 +127,35 @@ public class CognitoFederationService {
         CognitoUser user = cognitoService.provisionFederatedUser(transaction.userPoolId(), provider,
                 subject, issuer, mapAttributes(provider, claims));
         Instant signedInAt = clock.instant();
+        CognitoAuthenticationContext context = federatedContext(provider, claims);
         CognitoAuthorizationCode authorizationCode = new CognitoAuthorizationCode(
                 transaction.userPoolId(), transaction.clientId(), user.getUsername(), transaction.redirectUri(),
                 transaction.scopes(), transaction.nonce(), transaction.codeChallenge(),
-                signedInAt, signedInAt.plus(AUTHORIZATION_CODE_LIFETIME));
+                signedInAt, signedInAt.plus(AUTHORIZATION_CODE_LIFETIME), context);
         return stateStore.putAuthorizationCode(authorizationCode);
+    }
+
+    private CognitoAuthenticationContext federatedContext(IdentityProvider provider, JsonNode claims) {
+        int level = 1;
+        String acr = optionalText(claims, "acr");
+        if (acr != null) {
+            for (int candidate = 1; candidate <= 4; candidate++) {
+                if (acr.equals(provider.getAcrMapping().get("Level" + candidate))) {
+                    level = candidate;
+                    break;
+                }
+            }
+        }
+        List<String> methods = new ArrayList<>();
+        JsonNode amr = claims.path("amr");
+        if (amr.isArray()) {
+            for (JsonNode method : amr) {
+                if (method.isTextual() && RECOGNIZED_AMR.contains(method.asText())) {
+                    methods.add(method.asText());
+                }
+            }
+        }
+        return CognitoAuthenticationContext.federated(level, methods);
     }
 
     private IdentityProvider transactionProvider(CognitoAuthorizationTransaction transaction) {
@@ -116,6 +171,7 @@ public class CognitoFederationService {
                 resolved.setProviderType(stored.getProviderType());
                 resolved.setProviderDetails(details);
                 resolved.setAttributeMapping(stored.getAttributeMapping());
+                resolved.setAcrMapping(stored.getAcrMapping());
                 resolved.setIdpIdentifiers(stored.getIdpIdentifiers());
                 resolved.setCreationDate(stored.getCreationDate());
                 resolved.setLastModifiedDate(stored.getLastModifiedDate());

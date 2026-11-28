@@ -21,7 +21,14 @@ public record CognitoAuthorizationCode(
         String nonce,
         String codeChallenge,
         Instant authTime,
-        Instant expiresAt) {
+        Instant expiresAt,
+        CognitoAuthenticationContext context) {
+
+    public CognitoAuthorizationCode(String userPoolId, String clientId, String userId, String redirectUri,
+                                    List<String> scopes, String nonce, String codeChallenge, Instant authTime,
+                                    Instant expiresAt) {
+        this(userPoolId, clientId, userId, redirectUri, scopes, nonce, codeChallenge, authTime, expiresAt, null);
+    }
 
     public CognitoAuthorizationCode {
         scopes = List.copyOf(scopes);

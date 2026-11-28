@@ -99,9 +99,12 @@ public class CognitoOAuthController {
                               @QueryParam("code_challenge") String codeChallenge,
                               @QueryParam("code_challenge_method") String codeChallengeMethod,
                               @QueryParam("login_hint") String loginHint,
+                              @QueryParam("acr_values") String acrValues,
+                              @QueryParam("max_age") String maxAge,
+                              @QueryParam("prompt") String prompt,
                               @CookieParam(SESSION_COOKIE) String sessionId) {
         AuthorizationRequest request = new AuthorizationRequest(responseType, clientId, redirectUri, scope,
-                relyingPartyState, nonce, codeChallenge, codeChallengeMethod, loginHint);
+                relyingPartyState, nonce, codeChallenge, codeChallengeMethod, loginHint, acrValues, maxAge, prompt);
         String provider = trimToNull(providerName);
         if (provider == null || COGNITO_PROVIDER.equals(provider)) {
             return authorizeWithManagedLogin(requestContext, request, sessionId, provider != null);
@@ -113,13 +116,27 @@ public class CognitoOAuthController {
         }
         List<String> requestedScopes = splitScopes(scope);
         try {
-            String location = federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
-                    redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
-                    trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge));
+            authorizationRequirement(check.client(), request);
+            String location = acrValues == null && maxAge == null
+                    ? federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
+                            redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
+                            trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge))
+                    : federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
+                            redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
+                            trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge),
+                            acrValues, maxAge);
             return Response.status(Response.Status.FOUND).location(URI.create(location)).build();
         } catch (AwsException e) {
             return oauthError("invalid_request", e.getMessage());
         }
+    }
+
+    Response authorize(ContainerRequestContext requestContext, String clientId, String redirectUri,
+                       String responseType, String scope, String nonce, String providerName,
+                       String relyingPartyState, String codeChallenge, String codeChallengeMethod,
+                       String loginHint, String sessionId) {
+        return authorize(requestContext, clientId, redirectUri, responseType, scope, nonce, providerName,
+                relyingPartyState, codeChallenge, codeChallengeMethod, loginHint, null, null, null, sessionId);
     }
 
     /**
@@ -134,10 +151,27 @@ public class CognitoOAuthController {
         if (check.error() != null) {
             return check.error();
         }
-        Optional<String> code = check.client().getSupportedIdentityProviders().contains(COGNITO_PROVIDER)
-                ? issueAuthorizationCode(sessionId, check.client(), request) : Optional.empty();
+        AuthorizationRequirement requirement;
+        try {
+            requirement = authorizationRequirement(check.client(), request);
+        } catch (AwsException e) {
+            return oauthError("invalid_request", e.getMessage());
+        }
+        boolean reuseSession = !requirement.forceLogin()
+                && (requirement.levels().isEmpty()
+                        ? managedLoginService.sessionMeets(sessionId, check.client(), 0,
+                                requirement.maxAgeSeconds(), false)
+                        : requirement.levels().stream().anyMatch(level -> managedLoginService.sessionMeets(
+                                sessionId, check.client(), level, requirement.maxAgeSeconds(), false)));
+        Optional<String> code = reuseSession && check.client().getSupportedIdentityProviders().contains(COGNITO_PROVIDER)
+                ? managedLoginService.issueAuthorizationCode(sessionId, check.client(), request.redirectUri(),
+                        CognitoService.grantedScopes(check.client(), splitScopes(request.scope())),
+                        trimToNull(request.nonce()), trimToNull(request.codeChallenge())) : Optional.empty();
         if (code.isPresent()) {
             return redirectWithCode(request, code.get());
+        }
+        if (requirement.silent()) {
+            return redirectWithError(request, "login_required");
         }
         return Response.status(Response.Status.FOUND)
                 .header(HttpHeaders.LOCATION, loginPath(requestContext) + "?" + formEncode(request.parameters()))
@@ -156,9 +190,12 @@ public class CognitoOAuthController {
                               @QueryParam("state") String state,
                               @QueryParam("code_challenge") String codeChallenge,
                               @QueryParam("code_challenge_method") String codeChallengeMethod,
-                              @QueryParam("login_hint") String loginHint) {
+                              @QueryParam("login_hint") String loginHint,
+                              @QueryParam("acr_values") String acrValues,
+                              @QueryParam("max_age") String maxAge,
+                              @QueryParam("prompt") String prompt) {
         AuthorizationRequest request = new AuthorizationRequest(responseType, clientId, redirectUri, scope, state,
-                nonce, codeChallenge, codeChallengeMethod, loginHint);
+                nonce, codeChallenge, codeChallengeMethod, loginHint, acrValues, maxAge, prompt);
         AuthorizationCheck check = checkAuthorizationRequest(requestContext, request);
         if (check.error() != null) {
             return check.error();
@@ -178,6 +215,7 @@ public class CognitoOAuthController {
     @Produces({MediaType.TEXT_HTML, MediaType.APPLICATION_JSON})
     public Response login(@Context ContainerRequestContext requestContext,
                           @CookieParam(CSRF_COOKIE) String csrfCookie,
+                          @CookieParam(SESSION_COOKIE) String browserSessionId,
                           MultivaluedMap<String, String> formParams) {
         // The form carries the request in hidden fields. AWS's own form posts it in the query string
         // instead, so a script that replays AWS's form by posting only the credentials works too.
@@ -192,6 +230,30 @@ public class CognitoOAuthController {
         if (!csrfTokenMatches(csrfCookie, formParams.getFirst(CSRF_FIELD))) {
             return firstPage(requestContext, request, !choiceFactors.isEmpty(), Response.Status.FORBIDDEN,
                     "Your sign-in page expired. Sign in again.", username);
+        }
+        if (formParams.containsKey("step_up_password")) {
+            try {
+                managedLoginService.completePasswordStepUp(browserSessionId, check.client(),
+                        formParams.getFirst("password"));
+                return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(),
+                        browserSessionId, username);
+            } catch (AwsException e) {
+                return stepUpPasswordPage(requestContext, request, Response.Status.BAD_REQUEST,
+                        signInError(e), username, null);
+            }
+        }
+        if (formParams.containsKey("step_up_session")) {
+            String challengeSession = formParams.getFirst("step_up_session");
+            String challengeName = formParams.getFirst("step_up_challenge");
+            try {
+                managedLoginService.completeStepUp(browserSessionId, check.client(), challengeSession,
+                        challengeName, formParams.getFirst("code"));
+                return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(),
+                        browserSessionId, username);
+            } catch (AwsException e) {
+                return stepUpPage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e),
+                        username, challengeName, challengeSession, null);
+            }
         }
         if (!choiceFactors.isEmpty() && !formParams.containsKey("password")) {
             return continueChoiceBasedSignIn(requestContext, request, check.client(), choiceFactors, username,
@@ -216,6 +278,11 @@ public class CognitoOAuthController {
         return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(), sessionId, username);
     }
 
+    Response login(ContainerRequestContext requestContext, String csrfCookie,
+                   MultivaluedMap<String, String> formParams) {
+        return login(requestContext, csrfCookie, null, formParams);
+    }
+
     /**
      * One step of choice-based sign-in, which takes the username, then the factor when the policy offers
      * more than one, then the password or the emailed code. Every username gets the same steps, so they
@@ -230,7 +297,16 @@ public class CognitoOAuthController {
         }
         if (formParams.containsKey("code")) {
             return signInWithEmailCode(requestContext, request, client, username, formParams.getFirst("session"),
-                    formParams.getFirst("code"));
+                    formParams.getFirst("code"), formParams.getFirst("otp_challenge"));
+        }
+        if (formParams.containsKey("credential")) {
+            try {
+                String signedIn = managedLoginService.signInWithPasskey(client, formParams.getFirst("session"),
+                        formParams.getFirst("credential"));
+                return completeSignIn(requestContext, request, client, true, signedIn, username);
+            } catch (AwsException e) {
+                return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
+            }
         }
         String factor = formParams.getFirst("challenge");
         if (factor == null && factors.size() == 1) {
@@ -246,13 +322,22 @@ public class CognitoOAuthController {
         if ("PASSWORD".equals(factor)) {
             return passwordPage(requestContext, request, Response.Status.OK, null, username);
         }
+        if ("WEB_AUTHN".equals(factor)) {
+            try {
+                CognitoManagedLoginService.PasskeyChallenge challenge = managedLoginService.startPasskey(client,
+                        username);
+                return passkeyPage(requestContext, request, Response.Status.OK, null, username, challenge);
+            } catch (AwsException e) {
+                return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
+            }
+        }
         String userAuthSession;
         try {
-            userAuthSession = managedLoginService.sendEmailCode(client, username);
+            userAuthSession = managedLoginService.sendSignInCode(client, username, factor);
         } catch (AwsException e) {
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
         }
-        return codePage(requestContext, request, Response.Status.OK, null, username, userAuthSession);
+        return codePage(requestContext, request, Response.Status.OK, null, username, userAuthSession, factor);
     }
 
     /**
@@ -262,22 +347,23 @@ public class CognitoOAuthController {
      */
     private Response signInWithEmailCode(ContainerRequestContext requestContext, AuthorizationRequest request,
                                          UserPoolClient client, String username, String userAuthSession,
-                                         String code) {
+                                         String code, String challenge) {
+        String selectedChallenge = "SMS_OTP".equals(challenge) ? "SMS_OTP" : "EMAIL_OTP";
         if (trimToNull(userAuthSession) == null) {
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST,
                     "Your sign-in page expired. Sign in again.", username);
         }
         if (trimToNull(code) == null) {
-            return codePage(requestContext, request, Response.Status.BAD_REQUEST, "Enter the code from your email.",
-                    username, userAuthSession);
+            return codePage(requestContext, request, Response.Status.BAD_REQUEST, "Enter the code we sent.",
+                    username, userAuthSession, selectedChallenge);
         }
         String sessionId;
         try {
-            sessionId = managedLoginService.signInWithEmailCode(client, userAuthSession, code.trim());
+            sessionId = managedLoginService.signInWithCode(client, userAuthSession, code.trim(), selectedChallenge);
         } catch (AwsException e) {
             if ("CodeMismatchException".equals(e.getErrorCode()) || "ExpiredCodeException".equals(e.getErrorCode())) {
                 return codePage(requestContext, request, Response.Status.BAD_REQUEST, e.getMessage(), username,
-                        userAuthSession);
+                        userAuthSession, selectedChallenge);
             }
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
         }
@@ -287,7 +373,39 @@ public class CognitoOAuthController {
     /** Redirects a signed-in user to the callback with a code, and sets the session cookie that skips the form. */
     private Response completeSignIn(ContainerRequestContext requestContext, AuthorizationRequest request,
                                     UserPoolClient client, boolean choiceBased, String sessionId, String username) {
-        Optional<String> code = issueAuthorizationCode(sessionId, client, request);
+        AuthorizationRequirement requirement = authorizationRequirement(client, request);
+        int achievedTarget = requirement.targetLevel();
+        if (!requirement.levels().isEmpty()) {
+            achievedTarget = 0;
+            for (int candidate : requirement.levels()) {
+                if (managedLoginService.sessionMeets(sessionId, client, candidate,
+                        requirement.maxAgeSeconds(), true)) {
+                    achievedTarget = candidate;
+                    break;
+                }
+                if (managedLoginService.needsPasswordStepUp(sessionId, client, candidate)) {
+                    return stepUpPasswordPage(requestContext, request, Response.Status.OK, null, username, sessionId);
+                }
+                try {
+                    Optional<CognitoManagedLoginService.StepUpChallenge> challenge = managedLoginService.startStepUp(
+                            sessionId, client, candidate);
+                    if (challenge.isPresent()) {
+                        return stepUpPage(requestContext, request, Response.Status.OK, null,
+                                challenge.get().username(), challenge.get().name(), challenge.get().session(), sessionId);
+                    }
+                } catch (AwsException e) {
+                    if (!"Requested authentication level is unavailable".equals(e.getMessage())) {
+                        return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
+                                signInError(e), username);
+                    }
+                }
+            }
+            if (achievedTarget == 0) {
+                return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
+                        "Requested authentication level is unavailable", username);
+            }
+        }
+        Optional<String> code = issueAuthorizationCode(sessionId, client, request, true, achievedTarget);
         if (code.isEmpty()) {
             return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
                     CognitoAuthFlowHandler.INCORRECT_CREDENTIALS, username);
@@ -334,7 +452,7 @@ public class CognitoOAuthController {
             redirect = Response.status(Response.Status.FOUND).location(URI.create(logoutUri)).build();
         } else if (trimToNull(redirectUri) != null) {
             AuthorizationRequest request = new AuthorizationRequest(responseType, clientId, redirectUri, scope,
-                    state, nonce, codeChallenge, codeChallengeMethod, null);
+                    state, nonce, codeChallenge, codeChallengeMethod, null, null, null, null);
             AuthorizationCheck check = checkManagedLoginRequest(requestContext, request);
             if (check.error() != null) {
                 return check.error();
@@ -657,8 +775,12 @@ public class CognitoOAuthController {
         try {
             UserPool pool = cognitoService.describeUserPool(consumedCode.userPoolId());
             CognitoUser user = cognitoService.adminGetUser(consumedCode.userPoolId(), consumedCode.userId());
-            Map<String, Object> authentication = cognitoService.generateAuthResultForHostedAuth(user, pool, client,
-                    nonceClaim(consumedCode.nonce()), consumedCode.scopes(), consumedCode.authTime());
+            Map<String, Object> authentication = consumedCode.context() == null
+                    ? cognitoService.generateAuthResultForHostedAuth(user, pool, client,
+                            nonceClaim(consumedCode.nonce()), consumedCode.scopes(), consumedCode.authTime())
+                    : cognitoService.generateAuthResultForHostedAuth(user, pool, client,
+                            nonceClaim(consumedCode.nonce()), consumedCode.scopes(), consumedCode.authTime(),
+                            consumedCode.context());
             return tokenResponse(authentication);
         } catch (AwsException e) {
             LOG.error("Failed to redeem Cognito authorization code", e);
@@ -769,12 +891,74 @@ public class CognitoOAuthController {
         return redirect(request.redirectUri(), parameters);
     }
 
+    private Response redirectWithError(AuthorizationRequest request, String error) {
+        Map<String, String> parameters = new LinkedHashMap<>();
+        parameters.put("error", error);
+        if (request.state() != null) {
+            parameters.put("state", request.state());
+        }
+        return redirect(request.redirectUri(), parameters);
+    }
+
     /** Binds the code to the scopes the request is granted now; redemption never widens them. */
     private Optional<String> issueAuthorizationCode(String sessionId, UserPoolClient client,
-                                                    AuthorizationRequest request) {
+                                                     AuthorizationRequest request, boolean freshlyAuthenticated) {
+        AuthorizationRequirement requirement = authorizationRequirement(client, request);
+        return issueAuthorizationCode(sessionId, client, request, freshlyAuthenticated, requirement.targetLevel());
+    }
+
+    private Optional<String> issueAuthorizationCode(String sessionId, UserPoolClient client,
+                                                     AuthorizationRequest request, boolean freshlyAuthenticated,
+                                                     int targetLevel) {
+        AuthorizationRequirement requirement = authorizationRequirement(client, request);
+        if (!managedLoginService.sessionMeets(sessionId, client, targetLevel,
+                requirement.maxAgeSeconds(), freshlyAuthenticated)) {
+            return Optional.empty();
+        }
         return managedLoginService.issueAuthorizationCode(sessionId, client, request.redirectUri(),
                 CognitoService.grantedScopes(client, splitScopes(request.scope())), trimToNull(request.nonce()),
                 trimToNull(request.codeChallenge()));
+    }
+
+    private AuthorizationRequirement authorizationRequirement(UserPoolClient client, AuthorizationRequest request) {
+        UserPool pool = cognitoService.describeUserPool(client.getUserPoolId());
+        List<Integer> levels = new ArrayList<>();
+        if (request.acrValues() != null && !"LITE".equals(pool.getUserPoolTier())) {
+            for (String value : request.acrValues().trim().split("\\s+")) {
+                int level = CognitoAcrConfiguration.level(pool.getAcrConfiguration(), value);
+                if (level > 0 && !levels.contains(level)) {
+                    levels.add(level);
+                }
+            }
+            if (levels.isEmpty()) {
+                throw new AwsException("InvalidParameterException", "No recognized acr_values", 400);
+            }
+        }
+        long maxAge = Long.MAX_VALUE;
+        if (request.maxAge() != null) {
+            try {
+                maxAge = Long.parseLong(request.maxAge());
+            } catch (NumberFormatException e) {
+                throw new AwsException("InvalidParameterException", "max_age must be a non-negative integer", 400);
+            }
+            if (maxAge < 0L) {
+                throw new AwsException("InvalidParameterException", "max_age must be a non-negative integer", 400);
+            }
+        }
+        List<String> prompts = request.prompt() == null ? List.of() : List.of(request.prompt().split("\\s+"));
+        boolean silent = prompts.contains("none");
+        boolean forceLogin = prompts.contains("login") || maxAge == 0L;
+        if (silent && forceLogin) {
+            throw new AwsException("InvalidParameterException", "prompt=none cannot require login", 400);
+        }
+        return new AuthorizationRequirement(List.copyOf(levels), maxAge, forceLogin, silent);
+    }
+
+    private record AuthorizationRequirement(List<Integer> levels, long maxAgeSeconds,
+                                            boolean forceLogin, boolean silent) {
+        int targetLevel() {
+            return levels.isEmpty() ? 0 : levels.get(0);
+        }
     }
 
     /**
@@ -838,6 +1022,13 @@ public class CognitoOAuthController {
         if (check.error() == null && !check.client().getSupportedIdentityProviders().contains(COGNITO_PROVIDER)) {
             return AuthorizationCheck.rejected(
                     oauthError("invalid_request", "COGNITO is not a supported identity provider for this client"));
+        }
+        if (check.error() == null) {
+            try {
+                authorizationRequirement(check.client(), request);
+            } catch (AwsException e) {
+                return AuthorizationCheck.rejected(oauthError("invalid_request", e.getMessage()));
+            }
         }
         return check;
     }
@@ -948,7 +1139,9 @@ public class CognitoOAuthController {
         List<String> fields = new ArrayList<>();
         fields.add(hiddenField("username", username));
         for (String factor : factors) {
-            String label = "PASSWORD".equals(factor) ? "Sign in with your password" : "Email me a sign-in code";
+            String label = "PASSWORD".equals(factor) ? "Sign in with your password"
+                    : "SMS_OTP".equals(factor) ? "Text me a sign-in code"
+                            : "WEB_AUTHN".equals(factor) ? "Sign in with a passkey" : "Email me a sign-in code";
             fields.add("<button type=\"submit\" name=\"challenge\" value=\"" + CognitoHtml.escape(factor) + "\">"
                     + label + "</button>");
         }
@@ -957,14 +1150,105 @@ public class CognitoOAuthController {
 
     private Response codePage(ContainerRequestContext requestContext, AuthorizationRequest request,
                               Response.Status status, String error, String username, String userAuthSession) {
+        return codePage(requestContext, request, status, error, username, userAuthSession, "EMAIL_OTP");
+    }
+
+    private Response passkeyPage(ContainerRequestContext requestContext, AuthorizationRequest request,
+                                 Response.Status status, String error, String username,
+                                 CognitoManagedLoginService.PasskeyChallenge challenge) {
+        String nonce = stateStore.generateOpaqueKey();
+        String script = """
+                <script nonce="%s">
+                const decode = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')),
+                    character => character.charCodeAt(0));
+                const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+                    .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+                document.getElementById('passkey-button').addEventListener('click', async () => {
+                    try {
+                        const options = JSON.parse(document.getElementById('passkey-options').value);
+                        options.challenge = decode(options.challenge);
+                        options.allowCredentials = options.allowCredentials.map(item =>
+                            ({...item, id: decode(item.id)}));
+                        const credential = await navigator.credentials.get({publicKey: options});
+                        document.getElementById('passkey-credential').value = JSON.stringify({
+                            id: credential.id, rawId: encode(credential.rawId), type: credential.type,
+                            response: {authenticatorData: encode(credential.response.authenticatorData),
+                                clientDataJSON: encode(credential.response.clientDataJSON),
+                                signature: encode(credential.response.signature),
+                                userHandle: credential.response.userHandle
+                                    ? encode(credential.response.userHandle) : null}
+                        });
+                        document.getElementById('passkey-credential').form.submit();
+                    } catch (error) {
+                        document.getElementById('passkey-error').textContent = 'Passkey sign-in did not complete.';
+                    }
+                });
+                </script>
+                """.formatted(CognitoHtml.escape(nonce));
+        return signInPage(requestContext, request, status, error, List.of(
+                hiddenField("username", username), hiddenField("session", challenge.session()),
+                "<input id=\"passkey-options\" type=\"hidden\" value=\""
+                        + CognitoHtml.escape(challenge.options()) + "\">",
+                "<input id=\"passkey-credential\" type=\"hidden\" name=\"credential\">",
+                "<button id=\"passkey-button\" type=\"button\">Use passkey</button>",
+                "<p id=\"passkey-error\" role=\"alert\"></p>", script), nonce);
+    }
+
+    private Response codePage(ContainerRequestContext requestContext, AuthorizationRequest request,
+                              Response.Status status, String error, String username, String userAuthSession,
+                              String challenge) {
         return signInPage(requestContext, request, status, error, List.of(
                 hiddenField("username", username),
                 hiddenField("session", userAuthSession),
-                "<p>Enter the code we sent to your email address.</p>",
+                hiddenField("otp_challenge", challenge),
+                "<p>Enter the code we sent to your " + ("SMS_OTP".equals(challenge) ? "phone" : "email")
+                        + ".</p>",
                 "<label for=\"code\">Code</label>",
                 "<input id=\"code\" name=\"code\" type=\"text\" inputmode=\"numeric\""
                         + " autocomplete=\"one-time-code\" required>",
                 "<button type=\"submit\">Sign in</button>"));
+    }
+
+    private Response stepUpPage(ContainerRequestContext requestContext, AuthorizationRequest request,
+                                Response.Status status, String error, String username, String challengeName,
+                                String challengeSession, String browserSessionId) {
+        String instruction = "SOFTWARE_TOKEN_MFA".equals(challengeName)
+                ? "Enter the code from your authenticator app."
+                : "SMS_MFA".equals(challengeName) ? "Enter the code sent to your phone."
+                        : "Enter the code sent to your email address.";
+        Response page = signInPage(requestContext, request, status, error, List.of(
+                hiddenField("username", username), hiddenField("step_up_challenge", challengeName),
+                hiddenField("step_up_session", challengeSession), "<p>" + instruction + "</p>",
+                "<label for=\"code\">Code</label>",
+                "<input id=\"code\" name=\"code\" type=\"text\" inputmode=\"numeric\""
+                        + " autocomplete=\"one-time-code\" required>",
+                "<button type=\"submit\">Continue</button>"));
+        if (browserSessionId == null) {
+            return page;
+        }
+        return Response.fromResponse(page)
+                .header(HttpHeaders.SET_COOKIE, cookie(SESSION_COOKIE, browserSessionId,
+                        CognitoManagedLoginService.SESSION_LIFETIME.toSeconds(), isHttps(requestContext)))
+                .build();
+    }
+
+    private Response stepUpPasswordPage(ContainerRequestContext requestContext, AuthorizationRequest request,
+                                        Response.Status status, String error, String username,
+                                        String browserSessionId) {
+        Response page = signInPage(requestContext, request, status, error, List.of(
+                hiddenField("username", username), hiddenField("step_up_password", "1"),
+                "<p>Enter your password to continue.</p>",
+                "<label for=\"password\">Password</label>",
+                "<input id=\"password\" name=\"password\" type=\"password\""
+                        + " autocomplete=\"current-password\" required>",
+                "<button type=\"submit\">Continue</button>"));
+        if (browserSessionId == null) {
+            return page;
+        }
+        return Response.fromResponse(page)
+                .header(HttpHeaders.SET_COOKIE, cookie(SESSION_COOKIE, browserSessionId,
+                        CognitoManagedLoginService.SESSION_LIFETIME.toSeconds(), isHttps(requestContext)))
+                .build();
     }
 
     /** The username input, filled with the username given so far, or else with the request's {@code login_hint}. */
@@ -985,6 +1269,11 @@ public class CognitoOAuthController {
      */
     private Response signInPage(ContainerRequestContext requestContext, AuthorizationRequest request,
                                 Response.Status status, String error, List<String> fields) {
+        return signInPage(requestContext, request, status, error, fields, null);
+    }
+
+    private Response signInPage(ContainerRequestContext requestContext, AuthorizationRequest request,
+                                Response.Status status, String error, List<String> fields, String scriptNonce) {
         UserPoolClient client = cognitoService.findClientById(request.clientId());
         if (client.getSupportedIdentityProviders().isEmpty() && error == null) {
             error = "No sign-in providers are enabled for this application. Contact your administrator.";
@@ -1043,7 +1332,8 @@ public class CognitoOAuthController {
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .header("Referrer-Policy", "no-referrer")
                 .header("X-Content-Type-Options", "nosniff")
-                .header("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+                .header("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                        + (scriptNonce == null ? "" : "; script-src 'nonce-" + scriptNonce + "'"))
                 .header(HttpHeaders.SET_COOKIE, cookie(CSRF_COOKIE, csrfToken, null, isHttps(requestContext)))
                 .build();
     }
@@ -1176,13 +1466,15 @@ public class CognitoOAuthController {
     /** The authorization request that managed login carries from the authorize endpoint to the sign-in form and back. */
     private record AuthorizationRequest(String responseType, String clientId, String redirectUri, String scope,
                                         String state, String nonce, String codeChallenge,
-                                        String codeChallengeMethod, String loginHint) {
+                                        String codeChallengeMethod, String loginHint, String acrValues,
+                                        String maxAge, String prompt) {
 
         static AuthorizationRequest from(MultivaluedMap<String, String> parameters) {
             return new AuthorizationRequest(parameters.getFirst("response_type"), parameters.getFirst("client_id"),
                     parameters.getFirst("redirect_uri"), parameters.getFirst("scope"), parameters.getFirst("state"),
                     parameters.getFirst("nonce"), parameters.getFirst("code_challenge"),
-                    parameters.getFirst("code_challenge_method"), parameters.getFirst("login_hint"));
+                    parameters.getFirst("code_challenge_method"), parameters.getFirst("login_hint"),
+                    parameters.getFirst("acr_values"), parameters.getFirst("max_age"), parameters.getFirst("prompt"));
         }
 
         /** The parameters the request carried, in the order of AWS's redirect to the login endpoint. */
@@ -1197,6 +1489,9 @@ public class CognitoOAuthController {
             putIfPresent(parameters, "code_challenge", codeChallenge);
             putIfPresent(parameters, "code_challenge_method", codeChallengeMethod);
             putIfPresent(parameters, "login_hint", loginHint);
+            putIfPresent(parameters, "acr_values", acrValues);
+            putIfPresent(parameters, "max_age", maxAge);
+            putIfPresent(parameters, "prompt", prompt);
             return parameters;
         }
 
