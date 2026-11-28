@@ -642,7 +642,8 @@ RespondToAuthChallengeResponse completed = client.respondToAuthChallenge(r -> r.
         .challengeResponses(Map.of("USERNAME", "alice", "SOFTWARE_TOKEN_MFA_CODE", totpCode)));
 ```
 
-Refresh through `GetTokensFromRefreshToken`, `REFRESH_TOKEN_AUTH` when rotation is disabled,
+Completing a new step-up factor establishes a new `auth_time`. Refresh through
+`GetTokensFromRefreshToken`, `REFRESH_TOKEN_AUTH` when rotation is disabled,
 or OAuth `grant_type=refresh_token` keeps the original `acr`, `amr` and `auth_time`. When the
 app client's `RefreshTokenRotation.Feature` is `ENABLED`, refresh returns a new refresh token
 within the original validity window. A spent token is rejected after its configured retry grace

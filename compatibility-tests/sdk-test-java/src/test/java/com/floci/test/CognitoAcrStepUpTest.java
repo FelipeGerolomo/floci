@@ -77,7 +77,8 @@ class CognitoAcrStepUpTest {
                 JsonNode after = claims(stepped.authenticationResult().accessToken());
                 assertThat(after.path("acr").asText()).isEqualTo("urn:cognito:loa:4");
                 assertThat(after.path("amr").toString()).isEqualTo("[\"pwd\",\"otp\",\"mfa\"]");
-                assertThat(after.path("auth_time")).isEqualTo(before.path("auth_time"));
+                assertThat(after.path("auth_time").asLong()).isGreaterThanOrEqualTo(
+                        before.path("auth_time").asLong());
 
                 JsonNode refreshed = claims(cognito.getTokensFromRefreshToken(b -> b.clientId(clientId)
                         .refreshToken(stepped.authenticationResult().refreshToken()))
