@@ -116,15 +116,10 @@ public class CognitoOAuthController {
         }
         List<String> requestedScopes = splitScopes(scope);
         try {
-            authorizationRequirement(check.client(), request);
-            String location = acrValues == null && maxAge == null
-                    ? federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
-                            redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
-                            trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge))
-                    : federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
-                            redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
-                            trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge),
-                            acrValues, maxAge);
+            String location = federationService.beginAuthorization(check.client().getUserPoolId(), clientId,
+                    redirectUri, requestedScopes, CognitoService.grantedScopes(check.client(), requestedScopes),
+                    trimToNull(nonce), providerName, relyingPartyState, trimToNull(codeChallenge),
+                    check.requirement().levels(), maxAge);
             return Response.status(Response.Status.FOUND).location(URI.create(location)).build();
         } catch (AwsException e) {
             return oauthError("invalid_request", e.getMessage());
@@ -151,18 +146,11 @@ public class CognitoOAuthController {
         if (check.error() != null) {
             return check.error();
         }
-        AuthorizationRequirement requirement;
-        try {
-            requirement = authorizationRequirement(check.client(), request);
-        } catch (AwsException e) {
-            return oauthError("invalid_request", e.getMessage());
-        }
+        AuthorizationRequirement requirement = check.requirement();
         boolean reuseSession = !requirement.forceLogin()
-                && (requirement.levels().isEmpty()
-                        ? managedLoginService.sessionMeets(sessionId, check.client(), 0,
-                                requirement.maxAgeSeconds(), false)
-                        : requirement.levels().stream().anyMatch(level -> managedLoginService.sessionMeets(
-                                sessionId, check.client(), level, requirement.maxAgeSeconds(), false)));
+                && managedLoginService.firstMetLevel(sessionId, check.client(),
+                        requirement.levels().isEmpty() ? List.of(0) : requirement.levels(),
+                        requirement.maxAgeSeconds(), false).isPresent();
         Optional<String> code = reuseSession && check.client().getSupportedIdentityProviders().contains(COGNITO_PROVIDER)
                 ? managedLoginService.issueAuthorizationCode(sessionId, check.client(), request.redirectUri(),
                         CognitoService.grantedScopes(check.client(), splitScopes(request.scope())),
@@ -235,7 +223,7 @@ public class CognitoOAuthController {
             try {
                 managedLoginService.completePasswordStepUp(browserSessionId, check.client(),
                         formParams.getFirst("password"));
-                return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(),
+                return completeSignIn(requestContext, request, check, !choiceFactors.isEmpty(),
                         browserSessionId, username);
             } catch (AwsException e) {
                 return stepUpPasswordPage(requestContext, request, Response.Status.BAD_REQUEST,
@@ -248,7 +236,7 @@ public class CognitoOAuthController {
             try {
                 managedLoginService.completeStepUp(browserSessionId, check.client(), challengeSession,
                         challengeName, formParams.getFirst("code"));
-                return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(),
+                return completeSignIn(requestContext, request, check, !choiceFactors.isEmpty(),
                         browserSessionId, username);
             } catch (AwsException e) {
                 return stepUpPage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e),
@@ -256,7 +244,7 @@ public class CognitoOAuthController {
             }
         }
         if (!choiceFactors.isEmpty() && !formParams.containsKey("password")) {
-            return continueChoiceBasedSignIn(requestContext, request, check.client(), choiceFactors, username,
+            return continueChoiceBasedSignIn(requestContext, request, check, choiceFactors, username,
                     formParams);
         }
         String password = formParams.getFirst("password");
@@ -275,7 +263,7 @@ public class CognitoOAuthController {
         } catch (AwsException e) {
             return passwordPage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
         }
-        return completeSignIn(requestContext, request, check.client(), !choiceFactors.isEmpty(), sessionId, username);
+        return completeSignIn(requestContext, request, check, !choiceFactors.isEmpty(), sessionId, username);
     }
 
     Response login(ContainerRequestContext requestContext, String csrfCookie,
@@ -290,20 +278,21 @@ public class CognitoOAuthController {
      * travels between the steps in a hidden field, and the code step's USER_AUTH session with it.
      */
     private Response continueChoiceBasedSignIn(ContainerRequestContext requestContext, AuthorizationRequest request,
-                                               UserPoolClient client, List<String> factors, String username,
+                                               AuthorizationCheck check, List<String> factors, String username,
                                                MultivaluedMap<String, String> formParams) {
+        UserPoolClient client = check.client();
         if (trimToNull(username) == null) {
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, "Enter your username.", null);
         }
         if (formParams.containsKey("code")) {
-            return signInWithEmailCode(requestContext, request, client, username, formParams.getFirst("session"),
+            return signInWithEmailCode(requestContext, request, check, username, formParams.getFirst("session"),
                     formParams.getFirst("code"), formParams.getFirst("otp_challenge"));
         }
         if (formParams.containsKey("credential")) {
             try {
                 String signedIn = managedLoginService.signInWithPasskey(client, formParams.getFirst("session"),
                         formParams.getFirst("credential"));
-                return completeSignIn(requestContext, request, client, true, signedIn, username);
+                return completeSignIn(requestContext, request, check, true, signedIn, username);
             } catch (AwsException e) {
                 return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
             }
@@ -346,8 +335,9 @@ public class CognitoOAuthController {
      * or the code was right and has spent it, as when the user cannot sign in or PostAuthentication fails.
      */
     private Response signInWithEmailCode(ContainerRequestContext requestContext, AuthorizationRequest request,
-                                         UserPoolClient client, String username, String userAuthSession,
+                                         AuthorizationCheck check, String username, String userAuthSession,
                                          String code, String challenge) {
+        UserPoolClient client = check.client();
         String selectedChallenge = "SMS_OTP".equals(challenge) ? "SMS_OTP" : "EMAIL_OTP";
         if (trimToNull(userAuthSession) == null) {
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST,
@@ -367,13 +357,14 @@ public class CognitoOAuthController {
             }
             return usernamePage(requestContext, request, Response.Status.BAD_REQUEST, signInError(e), username);
         }
-        return completeSignIn(requestContext, request, client, true, sessionId, username);
+        return completeSignIn(requestContext, request, check, true, sessionId, username);
     }
 
     /** Redirects a signed-in user to the callback with a code, and sets the session cookie that skips the form. */
     private Response completeSignIn(ContainerRequestContext requestContext, AuthorizationRequest request,
-                                    UserPoolClient client, boolean choiceBased, String sessionId, String username) {
-        AuthorizationRequirement requirement = authorizationRequirement(client, request);
+                                    AuthorizationCheck check, boolean choiceBased, String sessionId, String username) {
+        UserPoolClient client = check.client();
+        AuthorizationRequirement requirement = check.requirement();
         int achievedTarget = requirement.targetLevel();
         if (!requirement.levels().isEmpty()) {
             achievedTarget = 0;
@@ -394,10 +385,8 @@ public class CognitoOAuthController {
                                 challenge.get().username(), challenge.get().name(), challenge.get().session(), sessionId);
                     }
                 } catch (AwsException e) {
-                    if (!"Requested authentication level is unavailable".equals(e.getMessage())) {
-                        return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
-                                signInError(e), username);
-                    }
+                    return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
+                            signInError(e), username);
                 }
             }
             if (achievedTarget == 0) {
@@ -405,7 +394,7 @@ public class CognitoOAuthController {
                         "Requested authentication level is unavailable", username);
             }
         }
-        Optional<String> code = issueAuthorizationCode(sessionId, client, request, true, achievedTarget);
+        Optional<String> code = issueAuthorizationCode(sessionId, client, request, requirement, achievedTarget);
         if (code.isEmpty()) {
             return firstPage(requestContext, request, choiceBased, Response.Status.BAD_REQUEST,
                     CognitoAuthFlowHandler.INCORRECT_CREDENTIALS, username);
@@ -901,18 +890,12 @@ public class CognitoOAuthController {
     }
 
     /** Binds the code to the scopes the request is granted now; redemption never widens them. */
+    /** Issues a code for a session that just signed in, once it meets {@code targetLevel}. */
     private Optional<String> issueAuthorizationCode(String sessionId, UserPoolClient client,
-                                                     AuthorizationRequest request, boolean freshlyAuthenticated) {
-        AuthorizationRequirement requirement = authorizationRequirement(client, request);
-        return issueAuthorizationCode(sessionId, client, request, freshlyAuthenticated, requirement.targetLevel());
-    }
-
-    private Optional<String> issueAuthorizationCode(String sessionId, UserPoolClient client,
-                                                     AuthorizationRequest request, boolean freshlyAuthenticated,
-                                                     int targetLevel) {
-        AuthorizationRequirement requirement = authorizationRequirement(client, request);
+                                                     AuthorizationRequest request,
+                                                     AuthorizationRequirement requirement, int targetLevel) {
         if (!managedLoginService.sessionMeets(sessionId, client, targetLevel,
-                requirement.maxAgeSeconds(), freshlyAuthenticated)) {
+                requirement.maxAgeSeconds(), true)) {
             return Optional.empty();
         }
         return managedLoginService.issueAuthorizationCode(sessionId, client, request.redirectUri(),
@@ -921,9 +904,9 @@ public class CognitoOAuthController {
     }
 
     private AuthorizationRequirement authorizationRequirement(UserPoolClient client, AuthorizationRequest request) {
-        UserPool pool = cognitoService.describeUserPool(client.getUserPoolId());
         List<Integer> levels = new ArrayList<>();
-        if (request.acrValues() != null && !"LITE".equals(pool.getUserPoolTier())) {
+        UserPool pool = request.acrValues() == null ? null : cognitoService.describeUserPool(client.getUserPoolId());
+        if (pool != null && !"LITE".equals(pool.getUserPoolTier())) {
             for (String value : request.acrValues().trim().split("\\s+")) {
                 int level = CognitoAcrConfiguration.level(pool.getAcrConfiguration(), value);
                 if (level > 0 && !levels.contains(level)) {
@@ -996,7 +979,11 @@ public class CognitoOAuthController {
         if (!allowsEveryScope(client, splitScopes(request.scope()))) {
             return AuthorizationCheck.rejected(invalidScopeRedirect(request));
         }
-        return check;
+        try {
+            return new AuthorizationCheck(client, null, authorizationRequirement(client, request));
+        } catch (AwsException e) {
+            return AuthorizationCheck.rejected(oauthError("invalid_request", e.getMessage()));
+        }
     }
 
     private static boolean allowsEveryScope(UserPoolClient client, List<String> scopes) {
@@ -1023,13 +1010,6 @@ public class CognitoOAuthController {
             return AuthorizationCheck.rejected(
                     oauthError("invalid_request", "COGNITO is not a supported identity provider for this client"));
         }
-        if (check.error() == null) {
-            try {
-                authorizationRequirement(check.client(), request);
-            } catch (AwsException e) {
-                return AuthorizationCheck.rejected(oauthError("invalid_request", e.getMessage()));
-            }
-        }
         return check;
     }
 
@@ -1045,7 +1025,7 @@ public class CognitoOAuthController {
         if (domainPoolId != null && !domainPoolId.equals(client.getUserPoolId())) {
             return AuthorizationCheck.rejected(oauthError("invalid_client", "Client not found"));
         }
-        return new AuthorizationCheck(client, null);
+        return new AuthorizationCheck(client, null, null);
     }
 
     /** Why the request's PKCE parameters are unusable, or null when it has none or valid ones. */
@@ -1503,10 +1483,11 @@ public class CognitoOAuthController {
     }
 
     /** The client an authorization request names, or the error response that rejects the request. */
-    private record AuthorizationCheck(UserPoolClient client, Response error) {
+    /** {@code requirement} is the parsed acr_values, max_age and prompt, set once the request passes every check. */
+    private record AuthorizationCheck(UserPoolClient client, Response error, AuthorizationRequirement requirement) {
 
         static AuthorizationCheck rejected(Response error) {
-            return new AuthorizationCheck(null, error);
+            return new AuthorizationCheck(null, error, null);
         }
     }
 }

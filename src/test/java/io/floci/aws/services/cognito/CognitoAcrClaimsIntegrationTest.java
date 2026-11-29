@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 import java.util.Base64;
+import java.util.List;
 
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoAction;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoJson;
@@ -168,6 +169,92 @@ class CognitoAcrClaimsIntegrationTest {
         assertFalse(fresh.has("AuthenticationResult"));
     }
 
+    /** The requested level outlives NEW_PASSWORD_REQUIRED: the preferred SMS factor cannot reach level 4. */
+    @Test
+    void stepUpTargetSurvivesANewPasswordChallenge() throws Exception {
+        String poolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"step-up-new-password\"}")
+                .path("UserPool").path("Id").asText();
+        cognitoJson("SetUserPoolMfaConfig", """
+                {"UserPoolId":"%s","MfaConfiguration":"OPTIONAL",
+                 "SmsMfaConfiguration":{"SmsAuthenticationMessage":"Your MFA code is {####}"},
+                 "SoftwareTokenMfaConfiguration":{"Enabled":true}}
+                """.formatted(poolId));
+        String clientId = cognitoJson("CreateUserPoolClient", """
+                {"UserPoolId":"%s","ClientName":"step-up-new-password",
+                 "ExplicitAuthFlows":["ALLOW_USER_PASSWORD_AUTH","ALLOW_USER_AUTH"]}
+                """.formatted(poolId)).path("UserPoolClient").path("ClientId").asText();
+        cognitoJson("AdminCreateUser", """
+                {"UserPoolId":"%s","Username":"carol","MessageAction":"SUPPRESS",
+                 "UserAttributes":[{"Name":"phone_number","Value":"+15550001234"}]}
+                """.formatted(poolId));
+        cognitoJson("AdminSetUserPassword", """
+                {"UserPoolId":"%s","Username":"carol","Password":"Perm1234!","Permanent":true}
+                """.formatted(poolId));
+        String accessToken = cognitoJson("InitiateAuth", """
+                {"ClientId":"%s","AuthFlow":"USER_PASSWORD_AUTH",
+                 "AuthParameters":{"USERNAME":"carol","PASSWORD":"Perm1234!"}}
+                """.formatted(clientId)).path("AuthenticationResult").path("AccessToken").asText();
+        String secret = cognitoJson("AssociateSoftwareToken", """
+                {"AccessToken":"%s"}
+                """.formatted(accessToken)).path("SecretCode").asText();
+        cognitoJson("VerifySoftwareToken", """
+                {"AccessToken":"%s","UserCode":"%s"}
+                """.formatted(accessToken, CognitoTotp.code(secret, clock.instant())));
+        cognitoJson("SetUserMFAPreference", """
+                {"AccessToken":"%s","SoftwareTokenMfaSettings":{"Enabled":true},
+                 "SMSMfaSettings":{"Enabled":true,"PreferredMfa":true}}
+                """.formatted(accessToken));
+        cognitoJson("AdminSetUserPassword", """
+                {"UserPoolId":"%s","Username":"carol","Password":"Temp1234!","Permanent":false}
+                """.formatted(poolId));
+
+        JsonNode newPassword = cognitoJson("InitiateAuth", """
+                {"ClientId":"%s","AuthFlow":"USER_AUTH",
+                 "AuthParameters":{"USERNAME":"carol","PASSWORD":"Temp1234!","PREFERRED_CHALLENGE":"PASSWORD",
+                 "TARGET_ACR_VALUES":"urn:cognito:loa:4"}}
+                """.formatted(clientId));
+        assertEquals("NEW_PASSWORD_REQUIRED", newPassword.path("ChallengeName").asText());
+        JsonNode totpChallenge = cognitoJson("RespondToAuthChallenge", """
+                {"ClientId":"%s","ChallengeName":"NEW_PASSWORD_REQUIRED","Session":"%s",
+                 "ChallengeResponses":{"USERNAME":"carol","NEW_PASSWORD":"Next1234!"}}
+                """.formatted(clientId, newPassword.path("Session").asText()));
+        assertEquals("SOFTWARE_TOKEN_MFA", totpChallenge.path("ChallengeName").asText());
+        JsonNode stepped = cognitoJson("RespondToAuthChallenge", """
+                {"ClientId":"%s","ChallengeName":"SOFTWARE_TOKEN_MFA","Session":"%s",
+                 "ChallengeResponses":{"USERNAME":"carol","SOFTWARE_TOKEN_MFA_CODE":"%s"}}
+                """.formatted(clientId, totpChallenge.path("Session").asText(),
+                CognitoTotp.code(secret, clock.instant()))).path("AuthenticationResult");
+        JsonNode claims = payload(stepped.path("AccessToken").asText());
+        assertEquals("urn:cognito:loa:4", claims.path("acr").asText());
+        assertEquals("[\"pwd\",\"otp\",\"mfa\"]", claims.path("amr").toString());
+    }
+
+    /** A missing USERNAME is a validation error, as before step-up checked the session's user. */
+    @Test
+    void passwordChallengeWithoutUsernameIsAnInvalidParameter() throws Exception {
+        String poolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"step-up-missing-username\"}")
+                .path("UserPool").path("Id").asText();
+        String clientId = cognitoJson("CreateUserPoolClient", """
+                {"UserPoolId":"%s","ClientName":"missing-username","ExplicitAuthFlows":["ALLOW_USER_AUTH"]}
+                """.formatted(poolId)).path("UserPoolClient").path("ClientId").asText();
+        cognitoJson("AdminCreateUser", """
+                {"UserPoolId":"%s","Username":"dave","MessageAction":"SUPPRESS"}
+                """.formatted(poolId));
+        cognitoJson("AdminSetUserPassword", """
+                {"UserPoolId":"%s","Username":"dave","Password":"Perm1234!","Permanent":true}
+                """.formatted(poolId));
+        JsonNode challenge = cognitoJson("InitiateAuth", """
+                {"ClientId":"%s","AuthFlow":"USER_AUTH",
+                 "AuthParameters":{"USERNAME":"dave","PREFERRED_CHALLENGE":"PASSWORD"}}
+                """.formatted(clientId));
+        assertEquals("PASSWORD", challenge.path("ChallengeName").asText());
+        cognitoAction("RespondToAuthChallenge", """
+                {"ClientId":"%s","ChallengeName":"PASSWORD","Session":"%s",
+                 "ChallengeResponses":{"PASSWORD":"Perm1234!"}}
+                """.formatted(clientId, challenge.path("Session").asText())).then().statusCode(400)
+                .body("__type", equalTo("InvalidParameterException"));
+    }
+
     @Test
     void stepUpOffersConfiguredSmsOtpWhenNoMessageMfaFactorIsEnabled() throws Exception {
         String poolId = cognitoJson("CreateUserPool", """
@@ -200,49 +287,38 @@ class CognitoAcrClaimsIntegrationTest {
     }
 
     @Test
-    void rotationKeepsClaimsAndRejectsAUsedRefreshToken() throws Exception {
-        String poolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"step-up-rotation\"}")
+    void refreshKeepsAcrAmrAndAuthTime() throws Exception {
+        String poolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"step-up-refresh\"}")
                 .path("UserPool").path("Id").asText();
         String clientId = cognitoJson("CreateUserPoolClient", """
-                {"UserPoolId":"%s","ClientName":"rotation",
-                 "ExplicitAuthFlows":["ALLOW_USER_PASSWORD_AUTH"],
-                 "RefreshTokenRotation":{"Feature":"ENABLED","RetryGracePeriodSeconds":0}}
+                {"UserPoolId":"%s","ClientName":"refresh",
+                 "ExplicitAuthFlows":["ALLOW_USER_PASSWORD_AUTH","ALLOW_REFRESH_TOKEN_AUTH"]}
                 """.formatted(poolId)).path("UserPoolClient").path("ClientId").asText();
         cognitoJson("AdminCreateUser", """
-                {"UserPoolId":"%s","Username":"rotation-user","MessageAction":"SUPPRESS"}
+                {"UserPoolId":"%s","Username":"refresh-user","MessageAction":"SUPPRESS"}
                 """.formatted(poolId));
         cognitoJson("AdminSetUserPassword", """
-                {"UserPoolId":"%s","Username":"rotation-user","Password":"Perm1234!","Permanent":true}
+                {"UserPoolId":"%s","Username":"refresh-user","Password":"Perm1234!","Permanent":true}
                 """.formatted(poolId));
         JsonNode initial = cognitoJson("InitiateAuth", """
                 {"ClientId":"%s","AuthFlow":"USER_PASSWORD_AUTH",
-                 "AuthParameters":{"USERNAME":"rotation-user","PASSWORD":"Perm1234!"}}
+                 "AuthParameters":{"USERNAME":"refresh-user","PASSWORD":"Perm1234!"}}
                 """.formatted(clientId)).path("AuthenticationResult");
-        String firstRefresh = initial.path("RefreshToken").asText();
-        JsonNode first = cognitoJson("GetTokensFromRefreshToken", """
-                {"ClientId":"%s","RefreshToken":"%s"}
-                """.formatted(clientId, firstRefresh)).path("AuthenticationResult");
+        String refreshToken = initial.path("RefreshToken").asText();
         JsonNode originalClaims = payload(initial.path("AccessToken").asText());
-        JsonNode firstClaims = payload(first.path("AccessToken").asText());
-        assertEquals(originalClaims.path("acr"), firstClaims.path("acr"));
-        assertEquals(originalClaims.path("amr"), firstClaims.path("amr"));
-        assertEquals(originalClaims.path("auth_time"), firstClaims.path("auth_time"));
-        assertFalse(first.path("RefreshToken").asText().equals(firstRefresh));
-        cognitoAction("GetTokensFromRefreshToken", """
+        JsonNode viaGetTokens = cognitoJson("GetTokensFromRefreshToken", """
                 {"ClientId":"%s","RefreshToken":"%s"}
-                """.formatted(clientId, firstRefresh)).then().statusCode(400)
-                .body("__type", equalTo("RefreshTokenReuseException"));
-        JsonNode second = cognitoJson("GetTokensFromRefreshToken", """
-                {"ClientId":"%s","RefreshToken":"%s"}
-                """.formatted(clientId, first.path("RefreshToken").asText())).path("AuthenticationResult");
-        JsonNode secondClaims = payload(second.path("AccessToken").asText());
-        assertEquals(originalClaims.path("acr"), secondClaims.path("acr"));
-        assertEquals(originalClaims.path("amr"), secondClaims.path("amr"));
-        assertEquals(originalClaims.path("auth_time"), secondClaims.path("auth_time"));
-        cognitoAction("InitiateAuth", """
+                """.formatted(clientId, refreshToken)).path("AuthenticationResult");
+        JsonNode viaInitiateAuth = cognitoJson("InitiateAuth", """
                 {"ClientId":"%s","AuthFlow":"REFRESH_TOKEN_AUTH",
                  "AuthParameters":{"REFRESH_TOKEN":"%s"}}
-                """.formatted(clientId, second.path("RefreshToken").asText())).then().statusCode(400);
+                """.formatted(clientId, refreshToken)).path("AuthenticationResult");
+        for (JsonNode refreshed : List.of(viaGetTokens, viaInitiateAuth)) {
+            JsonNode claims = payload(refreshed.path("AccessToken").asText());
+            assertEquals(originalClaims.path("acr"), claims.path("acr"));
+            assertEquals(originalClaims.path("amr"), claims.path("amr"));
+            assertEquals(originalClaims.path("auth_time"), claims.path("auth_time"));
+        }
     }
 
     private static JsonNode payload(String jwt) throws Exception {

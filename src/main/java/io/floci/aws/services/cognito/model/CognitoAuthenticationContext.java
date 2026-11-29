@@ -23,6 +23,11 @@ public record CognitoAuthenticationContext(List<String> methods, Integer asserte
         methods = List.copyOf(new LinkedHashSet<>(methods));
     }
 
+    /** Whether {@code method} is an authentication method reference a context can hold. */
+    public static boolean isKnownMethod(String method) {
+        return FACTORS.contains(method);
+    }
+
     public CognitoAuthenticationContext(List<String> methods) {
         this(methods, null);
     }

@@ -342,7 +342,7 @@ class CognitoFederationServiceTest {
                 """;
         String redirect = federationService.beginAuthorization(pool.getId(), "cognito-client",
                 "https://application.example.test/callback", List.of("openid"), List.of("openid"),
-                "nonce-value", "ExampleOidc", null, null, "urn:cognito:loa:4", "3600");
+                "nonce-value", "ExampleOidc", null, null, List.of(4), "3600");
         assertEquals("urn:idp:loa:4", queryValue(redirect, "acr_values"));
         assertEquals("3600", queryValue(redirect, "max_age"));
         String authorizationCode = federationService.completeAuthorization(queryValue(redirect, "state"),
@@ -351,6 +351,35 @@ class CognitoFederationServiceTest {
         assertEquals(4, code.context().level());
         assertEquals(List.of("pwd", "otp", "mfa"), code.context().amr());
         assertEquals(4, CognitoAuthenticationContext.deserialize(code.context().serialize()).level());
+    }
+
+    @Test
+    void federationRefusesALowerLevelThanRequested() {
+        createDefaultProvider();
+        cognitoService.updateIdentityProvider(pool.getId(), "ExampleOidc", null, null, null,
+                Map.of("Level1", "urn:idp:loa:1", "Level4", "urn:idp:loa:4"));
+        claimsResponse = """
+                {"sub":"provider-subject","iss":"https://issuer.example.test","acr":"urn:idp:loa:1"}
+                """;
+        String redirect = federationService.beginAuthorization(pool.getId(), "cognito-client",
+                "https://application.example.test/callback", List.of("openid"), List.of("openid"),
+                "nonce-value", "ExampleOidc", null, null, List.of(4), null);
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> federationService.completeAuthorization(queryValue(redirect, "state"), "provider-code"));
+        assertEquals("NotAuthorizedException", refused.getErrorCode());
+    }
+
+    @Test
+    void federationRefusesALevelTheProviderCannotBeAskedFor() {
+        createDefaultProvider();
+        cognitoService.updateIdentityProvider(pool.getId(), "ExampleOidc", null, null, null,
+                Map.of("Level1", "urn:idp:loa:1"));
+
+        AwsException refused = assertThrows(AwsException.class, () -> federationService.beginAuthorization(
+                pool.getId(), "cognito-client", "https://application.example.test/callback", List.of("openid"),
+                List.of("openid"), "nonce-value", "ExampleOidc", null, null, List.of(4), null));
+        assertEquals("InvalidParameterException", refused.getErrorCode());
     }
 
     @Test

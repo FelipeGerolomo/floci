@@ -14,11 +14,29 @@ public record CognitoAuthorizationTransaction(
         String relyingPartyState,
         String codeChallenge,
         Map<String, String> providerDetails,
-        Instant expiresAt) {
+        Instant expiresAt,
+        List<Integer> acrLevels) {
 
+    /** {@code acrLevels} are the assurance levels the relying party accepts, empty when it asked for none. */
     public CognitoAuthorizationTransaction {
         scopes = List.copyOf(scopes);
         providerDetails = providerDetails != null ? Map.copyOf(providerDetails) : Map.of();
+        acrLevels = acrLevels != null ? List.copyOf(acrLevels) : List.of();
+    }
+
+    public CognitoAuthorizationTransaction(
+            String userPoolId,
+            String clientId,
+            String redirectUri,
+            List<String> scopes,
+            String nonce,
+            String providerName,
+            String relyingPartyState,
+            String codeChallenge,
+            Map<String, String> providerDetails,
+            Instant expiresAt) {
+        this(userPoolId, clientId, redirectUri, scopes, nonce, providerName, relyingPartyState, codeChallenge,
+                providerDetails, expiresAt, List.of());
     }
 
     public CognitoAuthorizationTransaction(
@@ -32,6 +50,6 @@ public record CognitoAuthorizationTransaction(
             String codeChallenge,
             Instant expiresAt) {
         this(userPoolId, clientId, redirectUri, scopes, nonce, providerName, relyingPartyState, codeChallenge,
-                Map.of(), expiresAt);
+                Map.of(), expiresAt, List.of());
     }
 }

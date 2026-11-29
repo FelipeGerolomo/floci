@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -35,6 +36,7 @@ import static io.floci.aws.services.cognito.CognitoCustomDomainFixtures.refreshG
 import static io.floci.aws.services.cognito.CognitoCustomDomainFixtures.requestCertificate;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoAction;
 import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.cognitoJson;
+import static io.floci.aws.services.cognito.CognitoRestAssuredUtils.latestSms;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -247,6 +249,20 @@ class CognitoManagedLoginIntegrationTest {
 
     @Test
     void managedLoginPasskeySatisfiesLevelThreeThroughAuthorizationCode() throws Exception {
+        JsonNode claims = passkeySignInClaims("urn:cognito:loa:3");
+        assertEquals("urn:cognito:loa:3", claims.path("acr").asText());
+        assertEquals("[\"swk\"]", claims.path("amr").toString());
+    }
+
+    /** A passkey cannot step up to level 4, which needs a password, so the next acceptable level is used. */
+    @Test
+    void managedLoginPasskeyFallsThroughToTheNextAcceptableLevel() throws Exception {
+        JsonNode claims = passkeySignInClaims("urn:cognito:loa:4 urn:cognito:loa:3");
+        assertEquals("urn:cognito:loa:3", claims.path("acr").asText());
+        assertEquals("[\"swk\"]", claims.path("amr").toString());
+    }
+
+    private JsonNode passkeySignInClaims(String acrValues) throws Exception {
         String poolId = cognitoJson("CreateUserPool", """
                 {"PoolName":"ManagedPasskey",
                  "Policies":{"SignInPolicy":{"AllowedFirstAuthFactors":["PASSWORD","WEB_AUTHN"]}}}
@@ -276,7 +292,7 @@ class CognitoManagedLoginIntegrationTest {
                 {"AccessToken":"%s","Credential":%s}
                 """.formatted(accessToken, authenticator.register(creationOptions, "none")));
 
-        Map<String, String> query = withField(authorizeRequest(clientId), "acr_values", "urn:cognito:loa:3");
+        Map<String, String> query = withField(authorizeRequest(clientId), "acr_values", acrValues);
         Response usernamePage = loginPage(null, "/cognito-idp/oauth2/authorize", query);
         Response choices = post(null, usernamePage, Map.of("username", pool.username()));
         choices.then().statusCode(200).body(containsString("WEB_AUTHN"));
@@ -291,10 +307,57 @@ class CognitoManagedLoginIntegrationTest {
         String credential = authenticator.authenticate(options);
         Response completed = post(null, passkeyPage, Map.of("credential", credential));
         JsonNode tokens = MAPPER.readTree(redeem(null, clientId, code(completed), VERIFIER).asString());
-        JsonNode claims = jwtPayload(tokens.path("access_token").asText());
-        assertEquals("urn:cognito:loa:3", claims.path("acr").asText());
-        assertEquals("[\"swk\"]", claims.path("amr").toString());
         post(null, passkeyPage, Map.of("credential", credential)).then().statusCode(400);
+        return jwtPayload(tokens.path("access_token").asText());
+    }
+
+    /** The SMS step-up page answers its own challenge, so a client with a secret needs no SECRET_HASH. */
+    @Test
+    void managedLoginSmsStepUpWorksForAClientWithASecret() throws Exception {
+        String poolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"ManagedSmsStepUp\"}")
+                .path("UserPool").path("Id").asText();
+        cognitoJson("SetUserPoolMfaConfig", """
+                {"UserPoolId":"%s","MfaConfiguration":"OPTIONAL",
+                 "SmsMfaConfiguration":{"SmsAuthenticationMessage":"Your MFA code is {####}"}}
+                """.formatted(poolId));
+        JsonNode client = cognitoJson("CreateUserPoolClient", """
+                {"UserPoolId":"%s","ClientName":"confidential","GenerateSecret":true,
+                 "AllowedOAuthFlowsUserPoolClient":true,"AllowedOAuthFlows":["code"],
+                 "AllowedOAuthScopes":["openid","email"],"CallbackURLs":["%s"],
+                 "SupportedIdentityProviders":["COGNITO"]}
+                """.formatted(poolId, CALLBACK)).path("UserPoolClient");
+        String clientId = client.path("ClientId").asText();
+        String username = "sms-step-up-" + System.nanoTime();
+        String phone = "+1555" + ThreadLocalRandom.current().nextInt(1_000_000, 9_999_999);
+        cognitoJson("AdminCreateUser", """
+                {"UserPoolId":"%s","Username":"%s","MessageAction":"SUPPRESS",
+                 "UserAttributes":[{"Name":"phone_number","Value":"%s"}]}
+                """.formatted(poolId, username, phone));
+        cognitoJson("AdminSetUserPassword", """
+                {"UserPoolId":"%s","Username":"%s","Password":"%s","Permanent":true}
+                """.formatted(poolId, username, PASSWORD));
+        cognitoJson("AdminSetUserMFAPreference", """
+                {"UserPoolId":"%s","Username":"%s","SMSMfaSettings":{"Enabled":true}}
+                """.formatted(poolId, username));
+
+        Map<String, String> query = withField(authorizeRequest(clientId), "acr_values", "urn:cognito:loa:3");
+        Response passwordPage = loginPage(null, "/cognito-idp/oauth2/authorize", query);
+        Response challengePage = submit(null, passwordPage, username, PASSWORD);
+        challengePage.then().statusCode(200).body(containsString("step_up_session"));
+        Response completed = given().redirects().follow(false)
+                .cookie("XSRF-TOKEN", challengePage.getCookie("XSRF-TOKEN"))
+                .cookie("cognito", challengePage.getCookie("cognito"))
+                .formParams(hiddenFields(challengePage.asString()))
+                .formParam("code", CognitoCodes.sixDigitCode(latestSms(phone)))
+                .when().post("/cognito-idp/login");
+        completed.then().statusCode(302).header("Location", startsWith(CALLBACK + "?code="));
+        String accessToken = given().auth().preemptive().basic(clientId, client.path("ClientSecret").asText())
+                .formParam("grant_type", "authorization_code").formParam("code", code(completed))
+                .formParam("redirect_uri", CALLBACK).formParam("code_verifier", VERIFIER)
+                .when().post("/cognito-idp/oauth2/token").then().statusCode(200).extract().path("access_token");
+        JsonNode claims = jwtPayload(accessToken);
+        assertEquals("urn:cognito:loa:3", claims.path("acr").asText());
+        assertEquals("[\"pwd\",\"sms\",\"mfa\"]", claims.path("amr").toString());
     }
 
     /** The client allows only refresh: USER_PASSWORD_AUTH is refused, yet managed login signs in. */

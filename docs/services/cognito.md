@@ -643,11 +643,8 @@ RespondToAuthChallengeResponse completed = client.respondToAuthChallenge(r -> r.
 ```
 
 Completing a new step-up factor establishes a new `auth_time`. Refresh through
-`GetTokensFromRefreshToken`, `REFRESH_TOKEN_AUTH` when rotation is disabled,
-or OAuth `grant_type=refresh_token` keeps the original `acr`, `amr` and `auth_time`. When the
-app client's `RefreshTokenRotation.Feature` is `ENABLED`, refresh returns a new refresh token
-within the original validity window. A spent token is rejected after its configured retry grace
-period, and `REFRESH_TOKEN_AUTH` is unavailable. Legacy refresh tokens without an authentication
+`GetTokensFromRefreshToken`, `REFRESH_TOKEN_AUTH` or OAuth `grant_type=refresh_token` keeps the
+original `acr`, `amr` and `auth_time`. Legacy refresh tokens without an authentication
 context remain usable but do not gain a higher level on refresh.
 
 OIDC identity providers can set `AcrMapping` on `CreateIdentityProvider` or
@@ -655,7 +652,10 @@ OIDC identity providers can set `AcrMapping` on `CreateIdentityProvider` or
 maps the IdP's returned `acr` to a pool level, and retains only recognized `amr` values. An
 unknown IdP ACR maps to level 1; absent or unrecognized AMR becomes `["fed"]`. The IdP owns
 its factor verification. Values returned by the existing OIDC claim retrieval path are trusted
-as IdP assertions.
+as IdP assertions. When the authorize request carries `acr_values`, Floci refuses it if the
+provider's `AcrMapping` names none of the requested levels, and refuses the callback with
+`Requested authentication level is unavailable` when the level the IdP reports is below the
+lowest requested level.
 
 Managed Login accepts `acr_values`, `max_age`, and `prompt`. It reuses a browser session only
 when it meets the requested level and freshness. `prompt=login` requires a new sign-in;

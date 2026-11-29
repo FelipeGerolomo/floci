@@ -155,7 +155,6 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      */
     private static final String REFRESH_TOKEN_AUTH_TIME_FIELD = "auth_time=";
     private static final String REFRESH_TOKEN_AMR_FIELD = "amr=";
-    private static final String REFRESH_TOKEN_ROTATION_FIELD = "rot=";
 
     private static final String IDENTITIES_ATTRIBUTE = "identities";
 
@@ -3954,8 +3953,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 session, credential);
     }
 
-    Map<String, Object> startManagedLoginStepUp(UserPoolClient client, CognitoUser user,
-                                                  CognitoAuthenticationContext context, int targetLevel) {
+    Optional<Map<String, Object>> startManagedLoginStepUp(UserPoolClient client, CognitoUser user,
+                                                            CognitoAuthenticationContext context, int targetLevel) {
         return authFlowHandler.startManagedLoginStepUp(describeUserPool(client.getUserPoolId()), client, user,
                 context, targetLevel);
     }
@@ -5048,44 +5047,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
 
         UserPool pool = describeUserPool(poolId);
         CognitoUser user = adminGetUser(poolId, username);
-        if (!refreshTokenRotationEnabled(client)) {
-            ClaimsOverride override = authFlowHandler.preTokenGenerationForRefresh(pool, client, user, scopes,
-                    clientMetadata);
-            Map<String, Object> result = new HashMap<>();
-            result.put("AuthenticationResult", accessAndIdTokens(user, pool, client, override, refreshTokenUuid,
-                    scopes, refreshTokenAuthTime(parts, issuedAt), refreshTokenContext(parts)));
-            return result;
-        }
-        synchronized (userLock(poolId, user.getUsername())) {
-            String rotationKey = revokedTokenKey(poolId, "rotated:" + Digests.sha256Hex(refreshToken));
-            Optional<RevokedTokenInfo> priorRotation = revokedTokenStore.get(rotationKey);
-            long now = System.currentTimeMillis();
-            if (priorRotation.isPresent() && now >= priorRotation.get().getRevokedAt()
-                    + refreshTokenRotationGraceSeconds(client) * 1000L) {
-                throw new AwsException("RefreshTokenReuseException", "Refresh token has already been used", 400);
-            }
-            ClaimsOverride override = authFlowHandler.preTokenGenerationForRefresh(pool, client, user, scopes,
-                    clientMetadata);
-            Map<String, Object> authentication = accessAndIdTokens(user, pool, client, override, refreshTokenUuid,
-                    scopes, refreshTokenAuthTime(parts, issuedAt), refreshTokenContext(parts));
-            authentication.put("RefreshToken", buildRefreshToken(pool, user.getUsername(), clientId, issuedAt,
-                    refreshTokenUuid, scopes, refreshTokenAuthTime(parts, issuedAt), refreshTokenContext(parts),
-                    UUID.randomUUID().toString()));
-            long expiresAt = issuedAt / 1000L + resolveTokenLifetimeSeconds(client, "refresh");
-            revokedTokenStore.put(rotationKey, new RevokedTokenInfo(refreshTokenUuid, "rotated", user.getUsername(),
-                    poolId, now, expiresAt));
-            return Map.of("AuthenticationResult", authentication);
-        }
-    }
+        ClaimsOverride override = authFlowHandler.preTokenGenerationForRefresh(pool, client, user, scopes,
+                clientMetadata);
 
-    static boolean refreshTokenRotationEnabled(UserPoolClient client) {
-        Map<String, Object> config = client.getRefreshTokenRotation();
-        return config != null && "ENABLED".equals(config.get("Feature"));
-    }
-
-    private static long refreshTokenRotationGraceSeconds(UserPoolClient client) {
-        Object seconds = client.getRefreshTokenRotation().get("RetryGracePeriodSeconds");
-        return seconds instanceof Number value ? value.longValue() : 0L;
+        // Use refresh token UUID as origin_jti for derived tokens
+        Map<String, Object> result = new HashMap<>();
+        result.put("AuthenticationResult", accessAndIdTokens(user, pool, client, override, refreshTokenUuid,
+                scopes, refreshTokenAuthTime(parts, issuedAt), refreshTokenContext(parts)));
+        return result;
     }
 
     /**
@@ -6269,19 +6238,11 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
 
     String buildRefreshToken(UserPool pool, String username, String clientId, long issuedAt, String originJti,
                              List<String> grantedScopes, long authTime, CognitoAuthenticationContext context) {
-        return buildRefreshToken(pool, username, clientId, issuedAt, originJti, grantedScopes, authTime, context,
-                null);
-    }
-
-    private String buildRefreshToken(UserPool pool, String username, String clientId, long issuedAt, String originJti,
-                                     List<String> grantedScopes, long authTime, CognitoAuthenticationContext context,
-                                     String rotationId) {
         if (ensureRefreshTokenSecret(pool)) {
             poolStore.put(pool.getId(), pool);
         }
         String familyId = originJti != null ? originJti : UUID.randomUUID().toString();
         String raw = pool.getId() + "|" + username + "|" + clientId + "|" + issuedAt + "|" + familyId
-                + (rotationId == null ? "" : "|" + REFRESH_TOKEN_ROTATION_FIELD + rotationId)
                 + "|" + REFRESH_TOKEN_AUTH_TIME_FIELD + authTime;
         if (grantedScopes != null) {
             raw += "|" + REFRESH_TOKEN_SCOPE_FIELD + Base64Url.encode(String.join(" ", grantedScopes));
@@ -6329,10 +6290,6 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             if (hasAuthTime) {
                 end--;
             }
-            int authTimeIndex = hasAuthTime ? end : -1;
-            if (end > 0 && parts[end - 1].startsWith(REFRESH_TOKEN_ROTATION_FIELD)) {
-                end--;
-            }
             if (end < 5) {
                 return null;
             }
@@ -6350,7 +6307,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             fields[0] = parts[0];
             fields[1] = String.join("|", Arrays.copyOfRange(parts, 1, usernameEnd));
             System.arraycopy(parts, usernameEnd, fields, 2, 3);
-            fields[5] = hasAuthTime ? parts[authTimeIndex].substring(REFRESH_TOKEN_AUTH_TIME_FIELD.length()) : "";
+            fields[5] = hasAuthTime ? parts[end].substring(REFRESH_TOKEN_AUTH_TIME_FIELD.length()) : "";
             if (hasScopes) {
                 fields[6] = Base64Url.decode(parts[hasContext ? parts.length - 2 : parts.length - 1]
                         .substring(REFRESH_TOKEN_SCOPE_FIELD.length()));
@@ -6418,6 +6375,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             }
             return new VerifiedStepUpToken(new CognitoAuthenticationContext(factors), authTime);
         } catch (IllegalArgumentException e) {
+            // The token verified but names a method this emulator does not track, so it proves no factor.
+            LOG.debugv("Step-up access token carries no usable amr for {0}: {1}", user.getUsername(), e.getMessage());
             return new VerifiedStepUpToken(new CognitoAuthenticationContext(List.of()), 0L);
         } catch (Exception e) {
             throw new AwsException("NotAuthorizedException", "Invalid access token", 400);

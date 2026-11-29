@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -156,18 +157,34 @@ public class CognitoManagedLoginService {
 
     public boolean sessionMeets(String sessionId, UserPoolClient client, int targetLevel, long maxAgeSeconds,
                                 boolean freshlyAuthenticated) {
+        return firstMetLevel(sessionId, client, List.of(targetLevel), maxAgeSeconds, freshlyAuthenticated)
+                .isPresent();
+    }
+
+    /**
+     * The first of {@code levels} the browser's session meets, reading the session once, or empty when it
+     * meets none or is older than {@code maxAgeSeconds}. Level 0 asks for no assurance.
+     */
+    public OptionalInt firstMetLevel(String sessionId, UserPoolClient client, List<Integer> levels,
+                                     long maxAgeSeconds, boolean freshlyAuthenticated) {
         Optional<CognitoManagedLoginSession> session = currentSession(sessionId, client);
         if (session.isEmpty()) {
-            return false;
+            return OptionalInt.empty();
         }
         CognitoManagedLoginSession authenticated = session.get();
-        if (targetLevel > 0 && (authenticated.context() == null
-                || authenticated.context().level() < targetLevel)) {
-            return false;
-        }
-        return freshlyAuthenticated || maxAgeSeconds == Long.MAX_VALUE
+        boolean fresh = freshlyAuthenticated || maxAgeSeconds == Long.MAX_VALUE
                 || maxAgeSeconds > 0L && clock.instant().getEpochSecond()
                         - authenticated.authTime().getEpochSecond() <= maxAgeSeconds;
+        if (!fresh) {
+            return OptionalInt.empty();
+        }
+        int achieved = authenticated.context() == null ? 0 : authenticated.context().level();
+        for (int level : levels) {
+            if (level <= 0 || achieved >= level) {
+                return OptionalInt.of(level);
+            }
+        }
+        return OptionalInt.empty();
     }
 
     public Optional<StepUpChallenge> startStepUp(String sessionId, UserPoolClient client, int targetLevel) {
@@ -179,8 +196,12 @@ public class CognitoManagedLoginService {
         }
         CognitoManagedLoginSession current = session.get();
         CognitoUser user = cognitoService.adminGetUser(client.getUserPoolId(), current.username());
-        Map<String, Object> challenge = cognitoService.startManagedLoginStepUp(client, user, current.context(),
-                targetLevel);
+        Optional<Map<String, Object>> started = cognitoService.startManagedLoginStepUp(client, user,
+                current.context(), targetLevel);
+        if (started.isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, Object> challenge = started.get();
         String challengeSession = (String) challenge.get("Session");
         pendingStepUps.put(challengeSession, new PendingStepUp(sessionId, client.getClientId(), current.username(),
                 (String) challenge.get("ChallengeName"), targetLevel,
