@@ -201,6 +201,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     private final AtomicLong authEventSequence = new AtomicLong();
     private final Clock clock;
     private final String baseUrl;
+    private final CognitoIssuer issuer;
     private final String cloudFrontDomainSuffix;
     private final RegionResolver regionResolver;
     private final LambdaService lambdaService;
@@ -276,7 +277,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 certificateManager,
                 clock,
                 emulatorConfig.services().cognito().enforceTokenValidityLimits(),
-                new CustomSenderCodeEncryptor(kmsService)
+                new CustomSenderCodeEncryptor(kmsService),
+                emulatorConfig.services().cognito().issuerBaseUrl().orElse(null)
         );
     }
 
@@ -424,6 +426,32 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             Clock clock,
             boolean enforceTokenValidityLimits,
             CustomSenderCodeEncryptor customSenderCodeEncryptor) {
+        this(poolStore, clientStore, resourceServerStore, domainStore, identityProviderStore, userStore, groupStore,
+                revokedTokenStore, authEventStore, baseUrl, cloudFrontDomainSuffix, regionResolver, lambdaService,
+                acmService, verificationCodeService, messageDispatcher, certificateManager, clock,
+                enforceTokenValidityLimits, customSenderCodeEncryptor, null);
+    }
+
+    /** As above, with {@code floci.services.cognito.issuer-base-url}, or null for the default issuer. */
+    CognitoService(StorageBackend<String, UserPool> poolStore,
+            StorageBackend<String, UserPoolClient> clientStore,
+            StorageBackend<String, ResourceServer> resourceServerStore,
+            StorageBackend<String, UserPoolDomain> domainStore,
+            StorageBackend<String, IdentityProvider> identityProviderStore,
+            StorageBackend<String, CognitoUser> userStore,
+            StorageBackend<String, CognitoGroup> groupStore,
+            StorageBackend<String, RevokedTokenInfo> revokedTokenStore,
+            StorageBackend<String, CognitoAuthEvent> authEventStore,
+            String baseUrl,
+            String cloudFrontDomainSuffix,
+            RegionResolver regionResolver, LambdaService lambdaService, AcmService acmService,
+            VerificationCodeService verificationCodeService,
+            CognitoMessageDispatcher messageDispatcher,
+            TlsCertificateManager certificateManager,
+            Clock clock,
+            boolean enforceTokenValidityLimits,
+            CustomSenderCodeEncryptor customSenderCodeEncryptor,
+            String issuerBaseUrl) {
         this.poolStore = poolStore;
         this.authEventStore = authEventStore;
         this.clock = clock;
@@ -435,6 +463,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         this.groupStore = groupStore;
         this.revokedTokenStore = revokedTokenStore;
         this.baseUrl = baseUrl;
+        this.issuer = new CognitoIssuer(baseUrl, issuerBaseUrl);
         this.cloudFrontDomainSuffix = cloudFrontDomainSuffix;
         this.regionResolver = regionResolver;
         this.lambdaService = lambdaService;
@@ -3610,6 +3639,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             Map<String, String> validationData, Map<String, String> clientMetadata) {
         UserPool pool = describeUserPool(userPoolId);
         requireAvailableSignUpUsername(pool, username);
+        // "To create a user with no password, omit this parameter or submit a blank value. You can only
+        // create a passwordless user when passwordless sign-in is available."
+        boolean passwordless = password == null || password.isEmpty();
+        if (passwordless && passwordlessFactors(pool).isEmpty()) {
+            throw new AwsException("InvalidParameterException",
+                    "A password is required because the user pool does not offer passwordless sign-in.", 400);
+        }
 
         boolean aliasPool = usesAliasUsernames(pool);
         Map<String, String> resolvedAttributes = attributes == null
@@ -3630,9 +3666,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         CognitoUser user = new CognitoUser();
         user.setUsername(canonicalUsername);
         user.setUserPoolId(userPoolId);
-        updateUserPassword(user, password);
+        if (!passwordless) {
+            updateUserPassword(user, password);
+        }
         user.setUserStatus("UNCONFIRMED");
         user.getAttributes().putAll(resolvedAttributes);
+        if (passwordless) {
+            requirePasswordlessSignInAttribute(pool, user);
+        }
 
         // Ensure sub attribute is present (required by PreSignUp event)
         if (!user.getAttributes().containsKey("sub")) {
@@ -3733,11 +3774,26 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
 
     public void confirmSignUp(String clientId, String username, String confirmationCode,
                               Map<String, String> clientMetadata) {
+        confirmSignUp(clientId, username, confirmationCode, null, clientMetadata);
+    }
+
+    /**
+     * Confirms the sign-up and, when the request carries the {@code Session} SignUp returned, returns the
+     * session that signs the user in through USER_AUTH; otherwise returns null. A refused session leaves
+     * the user unconfirmed and the code unspent. A pool that confirms without a code returns no session,
+     * since no one-time password proved the address.
+     */
+    public String confirmSignUp(String clientId, String username, String confirmationCode,
+                                String signUpSession, Map<String, String> clientMetadata) {
         UserPoolClient client = clientStore.get(clientId)
                 .orElseThrow(() -> new AwsException("ResourceNotFoundException", "Client not found",
                         400));
         String userPoolId = client.getUserPoolId();
         CognitoUser resolvedUser = adminGetUser(userPoolId, username);
+        boolean withSession = signUpSession != null && !signUpSession.isEmpty();
+        if (withSession) {
+            authFlowHandler.requireSignUpSession(describeUserPool(userPoolId), client, signUpSession, username);
+        }
         UserPool pool;
         CognitoUser triggerUser;
         synchronized (userLock(userPoolId, resolvedUser.getUsername())) {
@@ -3746,6 +3802,23 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         }
         authFlowHandler.firePostConfirmation(pool, client, triggerUser,
                 clientMetadata, "PostConfirmation_ConfirmSignUp");
+        if (!withSession) {
+            return null;
+        }
+        DeliveryTarget confirmedBy = verificationCodeService != null && isSignUpConfirmationEnabled(pool)
+                ? resolveSignUpDeliveryTarget(pool, triggerUser) : null;
+        if (confirmedBy == null) {
+            authFlowHandler.discardSignUpSession(signUpSession);
+            return null;
+        }
+        return authFlowHandler.exchangeSignUpSession(pool, client, signUpSession, triggerUser.getUsername(),
+                "phone_number".equals(confirmedBy.attributeName()) ? "sms" : "email_otp");
+    }
+
+    /** The {@code Session} a SignUp response carries for a user who has to confirm with ConfirmSignUp. */
+    String issueSignUpSession(String clientId, CognitoUser user) {
+        UserPoolClient client = findClientById(clientId);
+        return authFlowHandler.issueSignUpSession(describeUserPool(client.getUserPoolId()), client, user);
     }
 
     /**
@@ -3900,6 +3973,12 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return authFlowHandler.initiateAuth(clientId, authFlow, authParameters, clientMetadata);
     }
 
+    /** {@code session} is the request's {@code Session}: a ConfirmSignUp session, which USER_AUTH reads. */
+    public Map<String, Object> initiateAuth(String clientId, String authFlow, Map<String, String> authParameters,
+                                             String session, Map<String, String> clientMetadata) {
+        return authFlowHandler.initiateAuth(clientId, authFlow, authParameters, clientMetadata, session);
+    }
+
     public Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
                                                   Map<String, String> authParameters) {
         return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, Map.of());
@@ -3909,6 +3988,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                                                   Map<String, String> authParameters,
                                                   Map<String, String> clientMetadata) {
         return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, clientMetadata);
+    }
+
+    public Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
+                                                  Map<String, String> authParameters,
+                                                  String session, Map<String, String> clientMetadata) {
+        return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, clientMetadata,
+                session);
     }
 
     /** Managed login's username and password check; see {@link CognitoAuthFlowHandler#authenticateManagedLogin}. */
@@ -4460,7 +4546,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     private void changePasswordUnderUserLock(String poolId, String username, String previousPassword,
             String proposedPassword) {
         CognitoUser user = adminGetUser(poolId, username);
-        if (user.getPasswordHash() != null && !user.getPasswordHash().equals(hashPassword(previousPassword))) {
+        // "Required if the user has a password. If the user has no password and only signs in with
+        // passwordless authentication options, you can omit this parameter."
+        if (user.getPasswordHash() != null
+                && (previousPassword == null || !user.getPasswordHash().equals(hashPassword(previousPassword)))) {
             throw new AwsException("NotAuthorizedException", "Incorrect username or password", 400);
         }
 
@@ -4927,8 +5016,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return response;
     }
 
+    /** The pool's token issuer: {@code floci.services.cognito.issuer-base-url} when set, else Floci's base URL. */
     public String getIssuer(String poolId) {
-        return baseUrl + "/" + poolId;
+        return issuer.issuer(poolId);
     }
 
     private String resolveUserPoolId(String region, Map<String, String> tags) {
@@ -4939,8 +5029,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return overrideId;
     }
 
+    /** The pool's keys, always on Floci's reachable base URL, whatever the configured issuer. */
     public String getJwksUri(String poolId) {
-        return getIssuer(poolId) + "/.well-known/jwks.json";
+        return baseUrl + "/" + poolId + "/.well-known/jwks.json";
     }
 
     /**
@@ -6516,11 +6607,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 || !"JWT".equalsIgnoreCase(header.path("typ").asText())) {
             throw new IllegalArgumentException("unsupported JWT algorithm");
         }
-        String issuer = textClaim(claims, "iss");
-        String poolId = issuer != null && issuer.startsWith(baseUrl + "/")
-                ? issuer.substring((baseUrl + "/").length()) : null;
+        String tokenIssuer = textClaim(claims, "iss");
+        String poolId = issuer.poolIdOf(tokenIssuer);
         UserPool pool = poolId == null ? null : poolStore.get(poolId).orElse(null);
-        if (pool == null || !getIssuer(poolId).equals(issuer)
+        if (pool == null || !getIssuer(poolId).equals(tokenIssuer)
                 || !getSigningKeyId(pool).equals(textClaim(header, "kid"))) {
             throw new IllegalArgumentException("invalid issuer or key");
         }

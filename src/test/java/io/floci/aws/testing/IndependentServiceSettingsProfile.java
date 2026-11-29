@@ -33,6 +33,8 @@ import java.util.Map;
  *   <li>{@code floci.services.cognito.enforce-token-validity-limits=false} lets an app client set a
  *   token validity outside the range AWS allows. {@code CognitoTokenValidityLimitsOffIntegrationTest}
  *   relies on it.</li>
+ *   <li>{@code floci.services.cognito.issuer-base-url=}{@value #COGNITO_ISSUER_BASE_URL} gives user pool
+ *   tokens AWS's issuer. {@code CognitoIssuerBaseUrlIntegrationTest} relies on it.</li>
  *   <li>{@code floci.services.scheduler.invocation-enabled=false} keeps the background schedule
  *   dispatcher off, so a schedule fires only when a test ticks a dispatcher of its own.
  *   {@code SchedulerRateFirstOccurrenceIntegrationTest} relies on it.</li>
@@ -104,6 +106,7 @@ import java.util.Map;
 public class IndependentServiceSettingsProfile implements QuarkusTestProfile {
 
     public static final String IAM_ACCOUNT_ALIAS = "seeded-alias";
+    public static final String COGNITO_ISSUER_BASE_URL = "https://cognito-idp.{region}.amazonaws.com";
 
     public static final String LAMBDA_PYTHON_312_IMAGE =
             "public.ecr.aws/lambda/python:3.12@sha256:" + "a".repeat(64);
@@ -120,6 +123,7 @@ public class IndependentServiceSettingsProfile implements QuarkusTestProfile {
                 Map.entry("floci.services.route53.vpc-association-control-plane-delay-ms", "150"),
                 Map.entry("floci.services.cloudfront.allowed-private-origin-hosts", "127.0.0.1"),
                 Map.entry("floci.services.cognito.enforce-token-validity-limits", "false"),
+                Map.entry("floci.services.cognito.issuer-base-url", COGNITO_ISSUER_BASE_URL),
                 Map.entry("floci.services.scheduler.invocation-enabled", "false"),
                 Map.entry("floci.services.rds-data.database-resuming-exception-enabled", "true"),
                 Map.entry("floci.services.rds.aurora-resume-delay-millis", "5000"),

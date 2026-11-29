@@ -88,6 +88,9 @@ final class CognitoAuthFlowHandler {
     private final ConcurrentHashMap<String, CustomAuthToken> customAuthSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, TotpSession> totpSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, MfaSession> mfaSessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SignUpSession> signUpSessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ConfirmedSignUpSession> confirmedSignUpSessions =
+            new ConcurrentHashMap<>();
     /**
      * Guards both USER_AUTH session maps and nothing else: no storage I/O or Lambda trigger runs under it,
      * so one user's sign-in cannot hold up another's. The code store redeems sign-in codes, once, outside it.
@@ -95,6 +98,16 @@ final class CognitoAuthFlowHandler {
     private final Object userAuthSessionLock = new Object();
     private final LinkedHashMap<String, UserAuthSession> userAuthSessions = new LinkedHashMap<>();
     private final LinkedHashMap<String, UserAuthSession> simulatedUserAuthSessions = new LinkedHashMap<>();
+
+    /** The {@code Session} SignUp returns, which ConfirmSignUp trades for a sign-in session. */
+    private record SignUpSession(String userPoolId, String username, String clientId, Instant expiresAt) {}
+
+    /**
+     * The {@code Session} ConfirmSignUp returns: USER_AUTH takes it, once, in place of a first factor.
+     * {@code method} is the AMR value of the code that confirmed the user, {@code email_otp} or {@code sms}.
+     */
+    private record ConfirmedSignUpSession(String userPoolId, String username, String clientId, Instant expiresAt,
+                                          String method) {}
 
     /** {@code recordAuthEvent}: the sign-in is a monitored flow, so its proof is recorded as a sign-in event. */
     private record SrpSession(String userPoolId, String username, String clientId,
@@ -219,6 +232,12 @@ final class CognitoAuthFlowHandler {
 
     Map<String, Object> initiateAuth(String clientId, String authFlow, Map<String, String> authParameters,
                                       Map<String, String> clientMetadata) {
+        return initiateAuth(clientId, authFlow, authParameters, clientMetadata, null);
+    }
+
+    /** {@code session} is the request's {@code Session}, which only USER_AUTH reads: a ConfirmSignUp session. */
+    Map<String, Object> initiateAuth(String clientId, String authFlow, Map<String, String> authParameters,
+                                      Map<String, String> clientMetadata, String session) {
         UserPoolClient client = service.findClientById(clientId);
         UserPool pool = service.describeUserPool(client.getUserPoolId());
 
@@ -241,7 +260,7 @@ final class CognitoAuthFlowHandler {
             }
             case "USER_AUTH" -> {
                 requireFlowEnabled(client, authFlow, "ALLOW_USER_AUTH");
-                yield handleUserAuth(pool, client, authParameters, clientMetadata);
+                yield handleUserAuth(pool, client, authParameters, clientMetadata, session);
             }
             default -> throw unsupportedAuthFlow(authFlow);
         };
@@ -249,6 +268,12 @@ final class CognitoAuthFlowHandler {
 
     Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
                                            Map<String, String> authParameters, Map<String, String> clientMetadata) {
+        return adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, clientMetadata, null);
+    }
+
+    Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
+                                           Map<String, String> authParameters, Map<String, String> clientMetadata,
+                                           String session) {
         UserPoolClient client = service.describeUserPoolClient(userPoolId, clientId);
         UserPool pool = service.describeUserPool(userPoolId);
 
@@ -293,7 +318,7 @@ final class CognitoAuthFlowHandler {
             }
             case "USER_AUTH" -> {
                 requireFlowEnabled(client, authFlow, "ALLOW_USER_AUTH");
-                yield handleUserAuth(pool, client, authParameters, clientMetadata);
+                yield handleUserAuth(pool, client, authParameters, clientMetadata, session);
             }
             default -> throw unsupportedAuthFlow(authFlow);
         };
@@ -1203,11 +1228,13 @@ final class CognitoAuthFlowHandler {
      * {@code PASSWORD_SRP} reuse {@link #authenticateWithPassword} and {@link #handleUserSrpAuth}
      * unchanged rather than reverifying the same credential a second way.
      *
-     * <p>Not implemented: the {@code ConfirmSignUp} session as a first-factor shortcut (tracked as a
-     * follow-up on the issue this was added for).
+     * <p>A {@code session} from ConfirmSignUp signs the user in without another factor: "Amazon Cognito
+     * assumes the SMS or email message one-time verification password from {@code ConfirmSignUp} as the
+     * primary authentication factor." See {@link #signInWithConfirmedSignUp}.
      */
     private Map<String, Object> handleUserAuth(UserPool pool, UserPoolClient client,
-                                                Map<String, String> params, Map<String, String> clientMetadata) {
+                                                Map<String, String> params, Map<String, String> clientMetadata,
+                                                String session) {
         if ("LITE".equals(pool.getUserPoolTier()) && params.containsKey("TARGET_ACR_VALUES")) {
             throw new AwsException("FeatureUnavailableInTierException",
                     "Step-up authentication requires the Essentials tier or higher", 400);
@@ -1226,6 +1253,9 @@ final class CognitoAuthFlowHandler {
             throw new AwsException("InvalidParameterException", "USERNAME is required", 400);
         }
         validateSecretHash(client, params, username);
+        if (session != null && !session.isEmpty()) {
+            return signInWithConfirmedSignUp(pool, client, username, session, clientMetadata);
+        }
         String preferred = params.get("PREFERRED_CHALLENGE");
         if (preferred != null && !PREFERRED_CHALLENGES.contains(preferred)) {
             throw new AwsException("InvalidParameterException",
@@ -1260,6 +1290,92 @@ final class CognitoAuthFlowHandler {
                     Map.of("USERNAME", user.getUsername()));
         }
         return startUserAuthChallenge(pool, client, user, preferred, available, true, params, clientMetadata);
+    }
+
+    // ──────────────────────────── Sign-in after ConfirmSignUp ────────────────────────────
+
+    /** The {@code Session} a SignUp response carries for a user who still has to confirm. */
+    String issueSignUpSession(UserPool pool, UserPoolClient client, CognitoUser user) {
+        purgeExpired(signUpSessions, SignUpSession::expiresAt);
+        String token = buildSessionToken(pool.getId(), user.getUsername(), client.getClientId());
+        signUpSessions.put(token, new SignUpSession(pool.getId(), user.getUsername(), client.getClientId(),
+                sessionExpiry(client, clock.instant())));
+        return token;
+    }
+
+    /**
+     * Refuses a SignUp session that is unknown, expired, or not this client's and user's, before
+     * ConfirmSignUp spends the code, so a refused session leaves the user unconfirmed and the code live.
+     */
+    void requireSignUpSession(UserPool pool, UserPoolClient client, String session, String username) {
+        SignUpSession state = signUpSessions.get(session);
+        if (state == null) {
+            throw new AwsException("NotAuthorizedException", "Session not found", 400);
+        }
+        requireSessionBinding(pool, client, username, state.userPoolId(), state.clientId(), state.username(),
+                state.expiresAt());
+    }
+
+    /**
+     * Spends the SignUp session of a user ConfirmSignUp just confirmed with a code sent by {@code method}
+     * ({@code email_otp} or {@code sms}), and returns the session that signs them in.
+     */
+    String exchangeSignUpSession(UserPool pool, UserPoolClient client, String session, String username,
+                                 String method) {
+        SignUpSession state = signUpSessions.remove(session);
+        if (state == null) {
+            throw new AwsException("NotAuthorizedException", "Session not found", 400);
+        }
+        requireSessionBinding(pool, client, username, state.userPoolId(), state.clientId(), state.username(),
+                state.expiresAt());
+        purgeExpired(confirmedSignUpSessions, ConfirmedSignUpSession::expiresAt);
+        String token = buildSessionToken(pool.getId(), state.username(), client.getClientId());
+        confirmedSignUpSessions.put(token, new ConfirmedSignUpSession(pool.getId(), state.username(),
+                client.getClientId(), sessionExpiry(client, clock.instant()), method));
+        return token;
+    }
+
+    /** Drops a SignUp session whose confirmation sent no code, so it cannot be traded later. */
+    void discardSignUpSession(String session) {
+        signUpSessions.remove(session);
+    }
+
+    /**
+     * USER_AUTH with a ConfirmSignUp session. The session is spent whatever the outcome. The confirmation
+     * code stands in for the first factor, so the tokens carry its method as {@code amr}, never {@code pwd};
+     * MFA the pool requires still follows, as after any first factor. "The user is eligible for the OTP
+     * authentication method" is required: the pool must still offer the matching passwordless factor.
+     */
+    private Map<String, Object> signInWithConfirmedSignUp(UserPool pool, UserPoolClient client, String username,
+                                                          String session, Map<String, String> clientMetadata) {
+        ConfirmedSignUpSession state = confirmedSignUpSessions.remove(session);
+        if (state == null) {
+            throw new AwsException("NotAuthorizedException", "Session not found", 400);
+        }
+        requireSessionBinding(pool, client, username, state.userPoolId(), state.clientId(), state.username(),
+                state.expiresAt());
+        CognitoUser user = service.adminGetUser(pool.getId(), state.username());
+        requireSignInEligible(user);
+        String factor = "sms".equals(state.method()) ? "SMS_OTP" : "EMAIL_OTP";
+        if (!allowedUserAuthChallenges(pool, user).contains(factor)) {
+            throw new AwsException("NotAuthorizedException", "Invalid session for the user.", 400);
+        }
+        firePreAuthentication(pool, client, user, null, clientMetadata, false);
+        return completePrimaryAuth(pool, client, user, "TokenGeneration_Authentication", clientMetadata, null,
+                CognitoAuthenticationContext.of(state.method()));
+    }
+
+    private void requireSessionBinding(UserPool pool, UserPoolClient client, String username, String poolId,
+                                       String clientId, String sessionUsername, Instant expiresAt) {
+        if (sessionExpired(expiresAt)) {
+            throw sessionExpiredException();
+        }
+        if (!pool.getId().equals(poolId) || !client.getClientId().equals(clientId)) {
+            throw new AwsException("NotAuthorizedException", "Session does not match client", 400);
+        }
+        if (!isSessionUser(pool, username, sessionUsername)) {
+            throw new AwsException("NotAuthorizedException", "Session does not match user", 400);
+        }
     }
 
     private Map<String, Object> handleStepUpUserAuth(UserPool pool, UserPoolClient client, CognitoUser user,

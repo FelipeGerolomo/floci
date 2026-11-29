@@ -141,10 +141,8 @@ public class CognitoAuthValidator {
 
     /**
      * The real emulator issuer for the configured pool ({@code cognitoService.getIssuer(poolId)}),
-     * unless the config carries an explicit override. There is no AWS-style
-     * {@code https://cognito-idp.<region>.amazonaws.com/<poolId>} guess here any more: Floci's own
-     * Cognito emulator never signs a token with that issuer, so comparing against it could never
-     * match a genuine emulator-issued token.
+     * unless the config carries an explicit override. That is the AWS-style issuer only when
+     * {@code floci.services.cognito.issuer-base-url} asks for it, so no AWS-style guess is made here.
      */
     private String expectedIssuer(Map<String, Object> config) {
         if (config == null) {

@@ -177,6 +177,34 @@ document must return the configured `issuer` and all three endpoints. Local test
 use HTTP. Google endpoint overrides in `ProviderDetails` are not used: endpoint selection is
 controlled by the server configuration.
 
+### Token issuer
+
+By default the `iss` claim of user pool tokens, and the `issuer` of each pool's
+`/.well-known/openid-configuration`, is Floci's base URL followed by the pool ID:
+`floci.base-url` (`FLOCI_BASE_URL`, default `http://localhost:4566`) with its host replaced by
+`floci.hostname` (`FLOCI_HOSTNAME`) when that is set, and its scheme switched to `https` when TLS is on.
+The JWKS URI is that issuer plus `/.well-known/jwks.json`. Setting the base URL to the address a host
+reaches Floci on, such as `http://localhost:4615`, makes `iss` match that address, but `iss` can never
+take AWS's form that way, because the JWKS URI would move with it.
+
+Set `floci.services.cognito.issuer-base-url` or `FLOCI_SERVICES_COGNITO_ISSUER_BASE_URL` to give
+tokens a different issuer base. `{region}` is replaced by the pool's region, the part of the pool ID
+before `_`, so AWS's issuer is:
+
+```
+FLOCI_SERVICES_COGNITO_ISSUER_BASE_URL=https://cognito-idp.{region}.amazonaws.com
+```
+
+Then `iss` in access and ID tokens, and `issuer` in discovery, are
+`https://cognito-idp.<region>.amazonaws.com/<userPoolId>`, while `jwks_uri` and the other discovery
+endpoints stay on Floci's base URL, so a verifier can fetch keys locally and still compare the issuer
+the AWS way. Every check of a token Floci issued (`GetUser`, `ChangePassword`, `GlobalSignOut`,
+`GetUserAuthFactors`, refresh, revocation, step-up, managed login and the OAuth endpoints, and the
+AppSync and Verified Permissions Cognito authorizers) expects the configured issuer, so tokens minted
+before the setting changed stop being accepted. The value must be an absolute `http` or `https` URL
+with a host and no user info, path, query or fragment; a trailing `/` is dropped. Floci refuses to
+start with any other value. Unset, the issuer is the base URL form above.
+
 Two deliberate divergences from AWS in identity provider registration:
 
 - **No create-time validation of `ProviderDetails`.** AWS resolves an OIDC provider's
@@ -341,8 +369,8 @@ passwordless pool generates a password. `TemporaryPasswordValidityDays` is not e
 
 | Action | Description |
 |--------|-------------|
-| SignUp | Creates a self-service user for an app client. With `VerificationMessageTemplate.DefaultEmailOption` of `CONFIRM_WITH_LINK`, the confirmation email carries a link instead of a code. |
-| ConfirmSignUp | Confirms a pending self-service signup. |
+| SignUp | Creates a self-service user for an app client. With `VerificationMessageTemplate.DefaultEmailOption` of `CONFIRM_WITH_LINK`, the confirmation email carries a link instead of a code. `Password` may be omitted or blank when the pool's `AllowedFirstAuthFactors` offers `EMAIL_OTP` or `SMS_OTP` (Essentials tier or higher): the user then has no password, and needs an email address or phone number for that factor. Without a passwordless factor, a missing password fails with `InvalidParameterException`. A user who still has to confirm also gets a `Session` for `ConfirmSignUp`. |
+| ConfirmSignUp | Confirms a pending self-service signup. With the `Session` from `SignUp`, it also returns a `Session` that signs the user in through `USER_AUTH`; see [Sign-in after ConfirmSignUp](#sign-in-after-confirmsignup). |
 | ResendConfirmationCode | Issues a new sign-up confirmation to an unconfirmed user, replacing the previous one, and returns where it was sent. A `CONFIRM_WITH_LINK` pool sends another confirmation link. |
 | GetUser | Returns attributes for the authenticated access-token user, and the MFA settings (`UserMFASettingList`, `PreferredMfaSetting`) once any is turned on. |
 | GetUserAuthFactors | Returns the authenticated access-token user's sign-in factors: `PASSWORD` when the user has a password, `EMAIL_OTP` and `SMS_OTP` when the email or phone number is verified, whatever the pool's `AllowedFirstAuthFactors` allows, as on AWS, `WEB_AUTHN` once the user has registered a passkey, and `SOFTWARE_TOKEN` once `VerifySoftwareToken` has confirmed an authenticator. The access token must carry the `aws.cognito.signin.user.admin` scope. `UserMFASettingList` and `PreferredMfaSetting` report the SMS, email and software-token MFA preferences set with `SetUserMFAPreference`. |
@@ -351,7 +379,7 @@ passwordless pool generates a password. `TemporaryPasswordValidityDays` is not e
 | UpdateUserAttributes | Updates attributes for the authenticated access-token user. A changed email or phone_number gets a verification code once the update is stored. The CustomMessage trigger shapes its message, with triggerSource `CustomMessage_UpdateUserAttribute`, the request's `ClientMetadata` and the user as stored. A message that cannot be sent fails the request with `CodeDeliveryFailureException` and leaves the update in place, as on AWS. |
 | DeleteUserAttributes | Deletes the named attributes from the authenticated access-token user. |
 | DeleteUser | Deletes the authenticated access-token user and removes them from their groups. An API Gateway Cognito authorizer rejects the user's existing tokens afterwards. |
-| ChangePassword | Changes the authenticated user's password. |
+| ChangePassword | Changes the authenticated user's password. `PreviousPassword` is required once the user has a password; a passwordless user may omit it to set their first password, which adds `PASSWORD` to `GetUserAuthFactors`. |
 | SetUserMFAPreference | Sets the authenticated access-token user's SMS, email and software-token MFA preferences from `SMSMfaSettings`, `EmailMfaSettings` and `SoftwareTokenMfaSettings`, and passkey MFA from `WebAuthnMfaSettings` (see [Passkeys](#passkeys)). See [MFA preferences](#mfa-preferences). |
 | GlobalSignOut | Revokes the access, ID and refresh tokens issued to the authenticated access-token user. |
 | StartWebAuthnRegistration | Returns the `CredentialCreationOptions` to register a passkey for the authenticated access-token user. See [Passkeys](#passkeys). |
@@ -548,8 +576,28 @@ and puts the default back when its `Policies` has no `SignInPolicy`. A `PREFERRE
 the list, because the policy leaves it out or the user has not set it up, gets `SELECT_CHALLENGE` and
 the list, as on AWS; one that names no challenge Cognito supports fails with
 `InvalidParameterException`. A `SELECT_CHALLENGE` answer outside the list fails with
-`InvalidParameterException`. It requires the user pool's tier to be Essentials or higher. The `ConfirmSignUp` session as a first-factor
-shortcut is not implemented yet.
+`InvalidParameterException`. It requires the user pool's tier to be Essentials or higher.
+
+### Sign-in after ConfirmSignUp
+
+As on AWS, a user who signs up and confirms with an emailed or texted code can sign in without a
+second code. `SignUp` returns a `Session`; pass it to `ConfirmSignUp` with the code, and pass the
+`Session` that `ConfirmSignUp` returns to `InitiateAuth` or `AdminInitiateAuth` with `AuthFlow`
+`USER_AUTH` and `AuthParameters` `USERNAME`. The response is `AuthenticationResult` with no challenge,
+unless the pool requires MFA, which follows as after any first factor. The tokens go through the
+normal path, pre token generation trigger (`TokenGeneration_Authentication`) included, and carry
+`amr` `["email_otp"]` (or `["sms"]` for a code sent by text message) and the matching `acr`, never
+`pwd`; their refresh token keeps that context.
+
+Each session is bound to the user pool, the app client and the user, is valid for the client's
+`AuthSessionValidity` from when it was issued, and is used once. A `SignUp` session that is unknown,
+expired, already traded, or of another client or user fails `ConfirmSignUp` with
+`NotAuthorizedException` and leaves the user unconfirmed and the code unspent. `ConfirmSignUp` without
+a `Session` behaves as before and returns none. The `ConfirmSignUp` session fails `USER_AUTH` with
+`NotAuthorizedException`: `Session not found` once used or unknown, `Invalid session for the user,
+session is expired.`, `Session does not match client`, or `Session does not match user`, and
+`Invalid session for the user.` when the pool no longer offers the factor the code was sent by. A pool
+that confirms without a code (no `AutoVerifiedAttributes`) returns no session from `ConfirmSignUp`.
 
 Any other `AuthFlow` value is rejected with `InvalidParameterException` and no tokens are issued.
 
@@ -562,11 +610,10 @@ challenges remain supported. `RESET_REQUIRED` still requires password recovery f
 Floci clears the SRP verifier when an administrator resets the password.
 See [AWS's custom SRP sequence](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-challenge.html#user-pool-lambda-challenge-srp-authentication).
 
-The challenge `Session` of a `USER_SRP_AUTH`, `CUSTOM_AUTH` or `USER_AUTH` sign-in is valid for 3 minutes
-from when it was issued, the AWS default for the client's `AuthSessionValidity`. Answering the challenge with
-an older session fails with `NotAuthorizedException` (`Invalid session for the user, session is expired.`)
-and the sign-in has to start again. A per-client `AuthSessionValidity` is not supported yet, and the
-`NEW_PASSWORD_REQUIRED` challenge does not check its session.
+The challenge `Session` of a `USER_SRP_AUTH`, `CUSTOM_AUTH` or `USER_AUTH` sign-in is valid for the
+client's `AuthSessionValidity` from when it was issued, 3 minutes by default as on AWS. Answering the
+challenge with an older session fails with `NotAuthorizedException` (`Invalid session for the user, session
+is expired.`) and the sign-in has to start again.
 
 An app client only accepts the flows in its `ExplicitAuthFlows`: `ALLOW_USER_PASSWORD_AUTH`,
 `ALLOW_USER_SRP_AUTH`, `ALLOW_CUSTOM_AUTH`, `ALLOW_USER_AUTH`, `ALLOW_ADMIN_USER_PASSWORD_AUTH` and
@@ -1238,5 +1285,8 @@ Tokens issued by Cognito auth flows and the OAuth token endpoint use the emulato
 ```
 http://localhost:4566/$POOL_ID
 ```
+
+To give them AWS's issuer instead, set `FLOCI_SERVICES_COGNITO_ISSUER_BASE_URL`; see
+[Token issuer](#token-issuer).
 
 This keeps the issuer, discovery document, JWKS URL, and token endpoint internally consistent for local JWT validation while supporting LocalStack-style confidential clients and resource-server-backed scopes.
