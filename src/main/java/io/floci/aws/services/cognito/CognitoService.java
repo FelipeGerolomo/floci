@@ -201,6 +201,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     private final AtomicLong authEventSequence = new AtomicLong();
     private final Clock clock;
     private final String baseUrl;
+    private final CognitoIssuer issuer;
     private final String cloudFrontDomainSuffix;
     private final RegionResolver regionResolver;
     private final LambdaService lambdaService;
@@ -276,7 +277,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 certificateManager,
                 clock,
                 emulatorConfig.services().cognito().enforceTokenValidityLimits(),
-                new CustomSenderCodeEncryptor(kmsService)
+                new CustomSenderCodeEncryptor(kmsService),
+                emulatorConfig.services().cognito().issuerBaseUrl().orElse(null)
         );
     }
 
@@ -424,6 +426,32 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             Clock clock,
             boolean enforceTokenValidityLimits,
             CustomSenderCodeEncryptor customSenderCodeEncryptor) {
+        this(poolStore, clientStore, resourceServerStore, domainStore, identityProviderStore, userStore, groupStore,
+                revokedTokenStore, authEventStore, baseUrl, cloudFrontDomainSuffix, regionResolver, lambdaService,
+                acmService, verificationCodeService, messageDispatcher, certificateManager, clock,
+                enforceTokenValidityLimits, customSenderCodeEncryptor, null);
+    }
+
+    /** As above, with {@code floci.services.cognito.issuer-base-url}, or null for the default issuer. */
+    CognitoService(StorageBackend<String, UserPool> poolStore,
+            StorageBackend<String, UserPoolClient> clientStore,
+            StorageBackend<String, ResourceServer> resourceServerStore,
+            StorageBackend<String, UserPoolDomain> domainStore,
+            StorageBackend<String, IdentityProvider> identityProviderStore,
+            StorageBackend<String, CognitoUser> userStore,
+            StorageBackend<String, CognitoGroup> groupStore,
+            StorageBackend<String, RevokedTokenInfo> revokedTokenStore,
+            StorageBackend<String, CognitoAuthEvent> authEventStore,
+            String baseUrl,
+            String cloudFrontDomainSuffix,
+            RegionResolver regionResolver, LambdaService lambdaService, AcmService acmService,
+            VerificationCodeService verificationCodeService,
+            CognitoMessageDispatcher messageDispatcher,
+            TlsCertificateManager certificateManager,
+            Clock clock,
+            boolean enforceTokenValidityLimits,
+            CustomSenderCodeEncryptor customSenderCodeEncryptor,
+            String issuerBaseUrl) {
         this.poolStore = poolStore;
         this.authEventStore = authEventStore;
         this.clock = clock;
@@ -435,6 +463,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         this.groupStore = groupStore;
         this.revokedTokenStore = revokedTokenStore;
         this.baseUrl = baseUrl;
+        this.issuer = new CognitoIssuer(baseUrl, issuerBaseUrl);
         this.cloudFrontDomainSuffix = cloudFrontDomainSuffix;
         this.regionResolver = regionResolver;
         this.lambdaService = lambdaService;
@@ -4987,8 +5016,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return response;
     }
 
+    /** The pool's token issuer: {@code floci.services.cognito.issuer-base-url} when set, else Floci's base URL. */
     public String getIssuer(String poolId) {
-        return baseUrl + "/" + poolId;
+        return issuer.issuer(poolId);
     }
 
     private String resolveUserPoolId(String region, Map<String, String> tags) {
@@ -4999,8 +5029,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return overrideId;
     }
 
+    /** The pool's keys, always on Floci's reachable base URL, whatever the configured issuer. */
     public String getJwksUri(String poolId) {
-        return getIssuer(poolId) + "/.well-known/jwks.json";
+        return baseUrl + "/" + poolId + "/.well-known/jwks.json";
     }
 
     /**
@@ -6576,11 +6607,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 || !"JWT".equalsIgnoreCase(header.path("typ").asText())) {
             throw new IllegalArgumentException("unsupported JWT algorithm");
         }
-        String issuer = textClaim(claims, "iss");
-        String poolId = issuer != null && issuer.startsWith(baseUrl + "/")
-                ? issuer.substring((baseUrl + "/").length()) : null;
+        String tokenIssuer = textClaim(claims, "iss");
+        String poolId = issuer.poolIdOf(tokenIssuer);
         UserPool pool = poolId == null ? null : poolStore.get(poolId).orElse(null);
-        if (pool == null || !getIssuer(poolId).equals(issuer)
+        if (pool == null || !getIssuer(poolId).equals(tokenIssuer)
                 || !getSigningKeyId(pool).equals(textClaim(header, "kid"))) {
             throw new IllegalArgumentException("invalid issuer or key");
         }

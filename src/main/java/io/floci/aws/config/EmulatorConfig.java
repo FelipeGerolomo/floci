@@ -2705,6 +2705,16 @@ public interface EmulatorConfig {
         String googleIssuer();
 
         /**
+         * The base of the {@code iss} claim in user pool tokens and of the {@code issuer} in each pool's
+         * OIDC discovery document, which append {@code /<userPoolId>}. {@code {region}} is replaced by the
+         * pool's region, so {@code https://cognito-idp.{region}.amazonaws.com} gives AWS's issuer. The JWKS
+         * URI and the other endpoints stay on Floci's base URL. Unset, the issuer is the base URL followed
+         * by the pool ID. Must be an absolute http or https URL with no user info, path, query or fragment.
+         * Env: {@code FLOCI_SERVICES_COGNITO_ISSUER_BASE_URL}
+         */
+        Optional<String> issuerBaseUrl();
+
+        /**
          * Rejects an app client whose token validity is outside AWS's limits: access and ID tokens
          * between 5 minutes and 1 day, refresh tokens between 60 minutes and 3,650 days. Env:
          * {@code FLOCI_SERVICES_COGNITO_ENFORCE_TOKEN_VALIDITY_LIMITS}
