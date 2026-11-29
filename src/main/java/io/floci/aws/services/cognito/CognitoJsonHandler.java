@@ -938,6 +938,7 @@ public class CognitoJsonHandler {
                 request.path("ClientId").asText(),
                 request.path("AuthFlow").asText(),
                 params,
+                request.path("Session").asText(null),
                 clientMetadata
         );
         return Response.ok(objectMapper.valueToTree(result)).build();
@@ -953,6 +954,7 @@ public class CognitoJsonHandler {
                 request.path("ClientId").asText(),
                 request.path("AuthFlow").asText(),
                 params,
+                request.path("Session").asText(null),
                 clientMetadata
         );
         return Response.ok(objectMapper.valueToTree(result)).build();
@@ -1019,6 +1021,7 @@ public class CognitoJsonHandler {
         response.put("UserConfirmed", "CONFIRMED".equals(user.getUserStatus()));
         response.put("UserSub", user.getAttributes().get("sub"));
         if (!"CONFIRMED".equals(user.getUserStatus())) {
+            response.put("Session", service.issueSignUpSession(request.path("ClientId").asText(), user));
             Map<String, String> deliveryDetails = service.signUpCodeDeliveryDetails(user);
             if (!deliveryDetails.isEmpty()) {
                 ObjectNode delivery = response.putObject("CodeDeliveryDetails");
@@ -1032,13 +1035,18 @@ public class CognitoJsonHandler {
 
     private Response handleConfirmSignUp(JsonNode request) {
         Map<String, String> clientMetadata = clientMetadata(request);
-        service.confirmSignUp(
+        String session = service.confirmSignUp(
                 request.path("ClientId").asText(),
                 request.path("Username").asText(),
                 request.path("ConfirmationCode").asText(),
+                request.path("Session").asText(null),
                 clientMetadata
         );
-        return Response.ok(objectMapper.createObjectNode()).build();
+        ObjectNode response = objectMapper.createObjectNode();
+        if (session != null) {
+            response.put("Session", session);
+        }
+        return Response.ok(response).build();
     }
 
     private Response handleResendConfirmationCode(JsonNode request) {

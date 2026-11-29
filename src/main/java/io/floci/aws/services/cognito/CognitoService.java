@@ -3745,11 +3745,26 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
 
     public void confirmSignUp(String clientId, String username, String confirmationCode,
                               Map<String, String> clientMetadata) {
+        confirmSignUp(clientId, username, confirmationCode, null, clientMetadata);
+    }
+
+    /**
+     * Confirms the sign-up and, when the request carries the {@code Session} SignUp returned, returns the
+     * session that signs the user in through USER_AUTH; otherwise returns null. A refused session leaves
+     * the user unconfirmed and the code unspent. A pool that confirms without a code returns no session,
+     * since no one-time password proved the address.
+     */
+    public String confirmSignUp(String clientId, String username, String confirmationCode,
+                                String signUpSession, Map<String, String> clientMetadata) {
         UserPoolClient client = clientStore.get(clientId)
                 .orElseThrow(() -> new AwsException("ResourceNotFoundException", "Client not found",
                         400));
         String userPoolId = client.getUserPoolId();
         CognitoUser resolvedUser = adminGetUser(userPoolId, username);
+        boolean withSession = signUpSession != null && !signUpSession.isEmpty();
+        if (withSession) {
+            authFlowHandler.requireSignUpSession(describeUserPool(userPoolId), client, signUpSession, username);
+        }
         UserPool pool;
         CognitoUser triggerUser;
         synchronized (userLock(userPoolId, resolvedUser.getUsername())) {
@@ -3758,6 +3773,23 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         }
         authFlowHandler.firePostConfirmation(pool, client, triggerUser,
                 clientMetadata, "PostConfirmation_ConfirmSignUp");
+        if (!withSession) {
+            return null;
+        }
+        DeliveryTarget confirmedBy = verificationCodeService != null && isSignUpConfirmationEnabled(pool)
+                ? resolveSignUpDeliveryTarget(pool, triggerUser) : null;
+        if (confirmedBy == null) {
+            authFlowHandler.discardSignUpSession(signUpSession);
+            return null;
+        }
+        return authFlowHandler.exchangeSignUpSession(pool, client, signUpSession, triggerUser.getUsername(),
+                "phone_number".equals(confirmedBy.attributeName()) ? "sms" : "email_otp");
+    }
+
+    /** The {@code Session} a SignUp response carries for a user who has to confirm with ConfirmSignUp. */
+    String issueSignUpSession(String clientId, CognitoUser user) {
+        UserPoolClient client = findClientById(clientId);
+        return authFlowHandler.issueSignUpSession(describeUserPool(client.getUserPoolId()), client, user);
     }
 
     /**
@@ -3912,6 +3944,12 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return authFlowHandler.initiateAuth(clientId, authFlow, authParameters, clientMetadata);
     }
 
+    /** {@code session} is the request's {@code Session}: a ConfirmSignUp session, which USER_AUTH reads. */
+    public Map<String, Object> initiateAuth(String clientId, String authFlow, Map<String, String> authParameters,
+                                             String session, Map<String, String> clientMetadata) {
+        return authFlowHandler.initiateAuth(clientId, authFlow, authParameters, clientMetadata, session);
+    }
+
     public Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
                                                   Map<String, String> authParameters) {
         return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, Map.of());
@@ -3921,6 +3959,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                                                   Map<String, String> authParameters,
                                                   Map<String, String> clientMetadata) {
         return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, clientMetadata);
+    }
+
+    public Map<String, Object> adminInitiateAuth(String userPoolId, String clientId, String authFlow,
+                                                  Map<String, String> authParameters,
+                                                  String session, Map<String, String> clientMetadata) {
+        return authFlowHandler.adminInitiateAuth(userPoolId, clientId, authFlow, authParameters, clientMetadata,
+                session);
     }
 
     /** Managed login's username and password check; see {@link CognitoAuthFlowHandler#authenticateManagedLogin}. */
