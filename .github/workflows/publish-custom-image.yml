@@ -1,0 +1,85 @@
+name: Publish Custom Image
+
+# Publishes a fork build of any ref to ghcr.io/felipegerolomo/floci-custom through the reusable
+# build-images.yml (JVM, native and native-compat images for linux/amd64 and linux/arm64), then
+# adds two tags to the compat image by digest: <tag>-compat, which moves with each run, and
+# <first 7 characters of the source commit>-compat, which names that commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source-ref:
+        description: Branch, tag, or commit to publish
+        required: true
+        type: string
+      tag:
+        description: Moving tag prefix; the compat image is also tagged <tag>-compat
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.source-ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build images
+    uses: ./.github/workflows/build-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      source-ref: ${{ inputs.source-ref }}
+      image: ghcr.io/felipegerolomo/floci-custom
+      publish-native: true
+
+  tag-compat:
+    name: Tag compat image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Add compat tags by digest
+        shell: bash
+        env:
+          COMPAT_DIGEST_REF: ${{ needs.build.outputs.compat-digest-ref }}
+          IMAGE: ghcr.io/felipegerolomo/floci-custom
+          SOURCE_SHA: ${{ needs.build.outputs.source-sha }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,110}$ ]]; then
+            echo "tag must be a valid OCI tag of at most 111 characters." >&2
+            exit 1
+          fi
+          if [[ -z "$COMPAT_DIGEST_REF" || -z "$SOURCE_SHA" ]]; then
+            echo "build-images.yml returned no compat digest or source revision." >&2
+            exit 1
+          fi
+          moving="$IMAGE:$TAG-compat"
+          commit="$IMAGE:${SOURCE_SHA:0:7}-compat"
+          docker buildx imagetools create --tag "$moving" --tag "$commit" "$COMPAT_DIGEST_REF"
+          docker buildx imagetools inspect "$moving"
+          {
+            echo "## Compat tags"
+            echo
+            echo "Source: \`$SOURCE_SHA\`"
+            echo
+            echo "| Tag | Digest reference |"
+            echo "| --- | --- |"
+            echo "| \`$moving\` | \`$COMPAT_DIGEST_REF\` |"
+            echo "| \`$commit\` | \`$COMPAT_DIGEST_REF\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
