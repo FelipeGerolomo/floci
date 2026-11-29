@@ -3610,6 +3610,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             Map<String, String> validationData, Map<String, String> clientMetadata) {
         UserPool pool = describeUserPool(userPoolId);
         requireAvailableSignUpUsername(pool, username);
+        // "To create a user with no password, omit this parameter or submit a blank value. You can only
+        // create a passwordless user when passwordless sign-in is available."
+        boolean passwordless = password == null || password.isEmpty();
+        if (passwordless && passwordlessFactors(pool).isEmpty()) {
+            throw new AwsException("InvalidParameterException",
+                    "A password is required because the user pool does not offer passwordless sign-in.", 400);
+        }
 
         boolean aliasPool = usesAliasUsernames(pool);
         Map<String, String> resolvedAttributes = attributes == null
@@ -3630,9 +3637,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         CognitoUser user = new CognitoUser();
         user.setUsername(canonicalUsername);
         user.setUserPoolId(userPoolId);
-        updateUserPassword(user, password);
+        if (!passwordless) {
+            updateUserPassword(user, password);
+        }
         user.setUserStatus("UNCONFIRMED");
         user.getAttributes().putAll(resolvedAttributes);
+        if (passwordless) {
+            requirePasswordlessSignInAttribute(pool, user);
+        }
 
         // Ensure sub attribute is present (required by PreSignUp event)
         if (!user.getAttributes().containsKey("sub")) {
@@ -4460,7 +4472,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     private void changePasswordUnderUserLock(String poolId, String username, String previousPassword,
             String proposedPassword) {
         CognitoUser user = adminGetUser(poolId, username);
-        if (user.getPasswordHash() != null && !user.getPasswordHash().equals(hashPassword(previousPassword))) {
+        // "Required if the user has a password. If the user has no password and only signs in with
+        // passwordless authentication options, you can omit this parameter."
+        if (user.getPasswordHash() != null
+                && (previousPassword == null || !user.getPasswordHash().equals(hashPassword(previousPassword)))) {
             throw new AwsException("NotAuthorizedException", "Incorrect username or password", 400);
         }
 

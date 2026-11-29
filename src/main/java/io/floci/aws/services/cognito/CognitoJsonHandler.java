@@ -1010,7 +1010,7 @@ public class CognitoJsonHandler {
         CognitoUser user = service.signUp(
                 request.path("ClientId").asText(),
                 request.path("Username").asText(),
-                request.path("Password").asText(),
+                request.path("Password").asText(null),
                 attrs,
                 validationData,
                 clientMetadata
