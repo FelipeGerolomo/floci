@@ -2,6 +2,7 @@ package io.floci.aws.services.cognito;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.services.cognito.model.CognitoAuthenticationContext;
 import io.floci.aws.services.cognito.model.CognitoAuthorizationCode;
 import io.floci.aws.services.cognito.model.CognitoAuthorizationTransaction;
 import io.floci.aws.services.cognito.model.CognitoUser;
@@ -15,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +28,7 @@ public class CognitoFederationService {
     private static final Duration TRANSACTION_LIFETIME = Duration.ofMinutes(5);
     private static final Duration AUTHORIZATION_CODE_LIFETIME = Duration.ofMinutes(5);
     private static final String OIDC_PROVIDER_TYPE = "OIDC";
+    private static final String REQUESTED_LEVEL_UNAVAILABLE = "Requested authentication level is unavailable";
 
     private final CognitoService cognitoService;
     private final CognitoFederationStateStore stateStore;
@@ -57,14 +61,38 @@ public class CognitoFederationService {
     public String beginAuthorization(String userPoolId, String clientId, String redirectUri,
                                      List<String> requestedScopes, List<String> grantedScopes, String nonce,
                                      String providerName, String relyingPartyState, String codeChallenge) {
+        return beginAuthorization(userPoolId, clientId, redirectUri, requestedScopes, grantedScopes, nonce,
+                providerName, relyingPartyState, codeChallenge, List.of(), null);
+    }
+
+    /**
+     * @param acrLevels the assurance levels the relying party accepts, most preferred first, or empty. The
+     *                  provider is asked for those its {@code AcrMapping} names, and the sign-in it reports
+     *                  must reach the lowest of them.
+     * @param maxAge    the relying party's {@code max_age}, passed on to the provider, or null
+     */
+    public String beginAuthorization(String userPoolId, String clientId, String redirectUri,
+                                     List<String> requestedScopes, List<String> grantedScopes, String nonce,
+                                     String providerName, String relyingPartyState, String codeChallenge,
+                                     List<Integer> acrLevels, String maxAge) {
         IdentityProvider provider = federationProvider(userPoolId, providerName);
         String authorizeEndpoint = requiredProviderDetail(provider, "authorize_url", "authorize endpoint");
         String providerClientId = requiredProviderDetail(provider, "client_id", "client_id");
         validateAuthorizeEndpoint(authorizeEndpoint, provider.getProviderName());
+        List<String> providerAcrValues = new ArrayList<>();
+        for (int level : acrLevels) {
+            String providerValue = provider.getAcrMapping().get("Level" + level);
+            if (providerValue != null && !providerAcrValues.contains(providerValue)) {
+                providerAcrValues.add(providerValue);
+            }
+        }
+        if (!acrLevels.isEmpty() && providerAcrValues.isEmpty()) {
+            throw new AwsException("InvalidParameterException", REQUESTED_LEVEL_UNAVAILABLE, 400);
+        }
         Instant expiresAt = clock.instant().plus(TRANSACTION_LIFETIME);
         CognitoAuthorizationTransaction transaction = new CognitoAuthorizationTransaction(userPoolId, clientId,
                 redirectUri, grantedScopes, nonce, providerName, relyingPartyState, codeChallenge,
-                provider.getProviderDetails(), expiresAt);
+                provider.getProviderDetails(), expiresAt, acrLevels);
         String state = stateStore.putTransaction(transaction);
 
         Map<String, String> parameters = new LinkedHashMap<>();
@@ -75,6 +103,12 @@ public class CognitoFederationService {
         parameters.put("state", state);
         if (nonce != null && !nonce.isBlank()) {
             parameters.put("nonce", nonce);
+        }
+        if (!providerAcrValues.isEmpty()) {
+            parameters.put("acr_values", String.join(" ", providerAcrValues));
+        }
+        if (maxAge != null) {
+            parameters.put("max_age", maxAge);
         }
         return appendQuery(authorizeEndpoint, parameters);
     }
@@ -96,11 +130,39 @@ public class CognitoFederationService {
         CognitoUser user = cognitoService.provisionFederatedUser(transaction.userPoolId(), provider,
                 subject, issuer, mapAttributes(provider, claims));
         Instant signedInAt = clock.instant();
+        CognitoAuthenticationContext context = federatedContext(provider, claims);
+        if (!transaction.acrLevels().isEmpty()
+                && context.level() < Collections.min(transaction.acrLevels())) {
+            throw new AwsException("NotAuthorizedException", REQUESTED_LEVEL_UNAVAILABLE, 400);
+        }
         CognitoAuthorizationCode authorizationCode = new CognitoAuthorizationCode(
                 transaction.userPoolId(), transaction.clientId(), user.getUsername(), transaction.redirectUri(),
                 transaction.scopes(), transaction.nonce(), transaction.codeChallenge(),
-                signedInAt, signedInAt.plus(AUTHORIZATION_CODE_LIFETIME));
+                signedInAt, signedInAt.plus(AUTHORIZATION_CODE_LIFETIME), context);
         return stateStore.putAuthorizationCode(authorizationCode);
+    }
+
+    private CognitoAuthenticationContext federatedContext(IdentityProvider provider, JsonNode claims) {
+        int level = 1;
+        String acr = optionalText(claims, "acr");
+        if (acr != null) {
+            for (int candidate = 1; candidate <= 4; candidate++) {
+                if (acr.equals(provider.getAcrMapping().get("Level" + candidate))) {
+                    level = candidate;
+                    break;
+                }
+            }
+        }
+        List<String> methods = new ArrayList<>();
+        JsonNode amr = claims.path("amr");
+        if (amr.isArray()) {
+            for (JsonNode method : amr) {
+                if (method.isTextual() && CognitoAuthenticationContext.isKnownMethod(method.asText())) {
+                    methods.add(method.asText());
+                }
+            }
+        }
+        return CognitoAuthenticationContext.federated(level, methods);
     }
 
     private IdentityProvider transactionProvider(CognitoAuthorizationTransaction transaction) {
@@ -116,6 +178,7 @@ public class CognitoFederationService {
                 resolved.setProviderType(stored.getProviderType());
                 resolved.setProviderDetails(details);
                 resolved.setAttributeMapping(stored.getAttributeMapping());
+                resolved.setAcrMapping(stored.getAcrMapping());
                 resolved.setIdpIdentifiers(stored.getIdpIdentifiers());
                 resolved.setCreationDate(stored.getCreationDate());
                 resolved.setLastModifiedDate(stored.getLastModifiedDate());

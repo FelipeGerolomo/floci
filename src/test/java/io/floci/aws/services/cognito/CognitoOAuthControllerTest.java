@@ -83,7 +83,7 @@ class CognitoOAuthControllerTest {
     @Test
     void authorizeRedirectsToConfiguredIdentityProvider() {
         when(federationService.beginAuthorization(POOL_ID, CLIENT_ID, CALLBACK_URI, List.of("openid"), List.of("openid"),
-                "nonce", "ExampleOidc", " relying-party-state ", RFC_7636_CHALLENGE))
+                "nonce", "ExampleOidc", " relying-party-state ", RFC_7636_CHALLENGE, List.of(), null))
                 .thenReturn("https://provider.example.test/authorize?state=provider-state");
 
         Response response = controller.authorize(requestContext(null), CLIENT_ID, CALLBACK_URI, "code", "openid", "nonce",
@@ -215,7 +215,7 @@ class CognitoOAuthControllerTest {
         assertEquals(CALLBACK_URI + "?error_description=invalid_scope&error=invalid_request",
                 withoutState.getHeaderString("Location"));
         verify(federationService, never()).beginAuthorization(any(), any(), any(), any(), any(), any(), any(), any(),
-                any());
+                any(), any(), any());
     }
 
     /**

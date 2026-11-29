@@ -68,6 +68,11 @@ public class CognitoFederationStateStore {
         }
     }
 
+    public boolean replaceSession(String sessionId, CognitoManagedLoginSession expected,
+                                  CognitoManagedLoginSession updated) {
+        return sessionId != null && sessions.replace(sessionId, expected, updated);
+    }
+
     /** A random value in the form of this store's keys, for tokens that are not stored, such as the CSRF token. */
     String generateOpaqueKey() {
         byte[] bytes = new byte[OPAQUE_KEY_BYTES];

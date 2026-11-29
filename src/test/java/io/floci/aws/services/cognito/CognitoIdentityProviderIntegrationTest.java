@@ -121,6 +121,33 @@ class CognitoIdentityProviderIntegrationTest {
     }
 
     @Test
+    @Order(15)
+    void acrMappingPersistsAndValidatesProviderValues() throws Exception {
+        String ownPoolId = cognitoJson("CreateUserPool", "{\"PoolName\":\"AcrMappingPool\"}")
+                .path("UserPool").path("Id").asText();
+        JsonNode created = cognitoJson("CreateIdentityProvider", """
+                {"UserPoolId":"%s","ProviderName":"AcrOidc","ProviderType":"OIDC",
+                 "ProviderDetails":%s,"AcrMapping":{"Level4":"urn:idp:loa:4"}}
+                """.formatted(ownPoolId, OIDC_DETAILS)).path("IdentityProvider");
+        assertEquals("urn:idp:loa:4", created.path("AcrMapping").path("Level4").asText());
+        JsonNode described = cognitoJson("DescribeIdentityProvider", """
+                {"UserPoolId":"%s","ProviderName":"AcrOidc"}
+                """.formatted(ownPoolId)).path("IdentityProvider");
+        assertEquals(created.path("AcrMapping"), described.path("AcrMapping"));
+        JsonNode updated = cognitoJson("UpdateIdentityProvider", """
+                {"UserPoolId":"%s","ProviderName":"AcrOidc",
+                 "AcrMapping":{"Level3":"urn:idp:loa:3"}}
+                """.formatted(ownPoolId)).path("IdentityProvider");
+        assertEquals("urn:idp:loa:3", updated.path("AcrMapping").path("Level3").asText());
+        assertFalse(updated.path("AcrMapping").has("Level4"));
+        cognitoAction("UpdateIdentityProvider", """
+                {"UserPoolId":"%s","ProviderName":"AcrOidc",
+                 "AcrMapping":{"Level5":"invalid"}}
+                """.formatted(ownPoolId)).then().statusCode(400)
+                .body("__type", equalTo("InvalidParameterException"));
+    }
+
+    @Test
     @Order(5)
     void createRejectsDuplicateProviderName() {
         cognitoAction("CreateIdentityProvider", """

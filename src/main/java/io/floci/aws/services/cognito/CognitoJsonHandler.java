@@ -465,7 +465,8 @@ public class CognitoJsonHandler {
                 request.path("ProviderType").asText(null),
                 readStringMap(request, "ProviderDetails"),
                 readStringMap(request, "AttributeMapping"),
-                readStringList(request, "IdpIdentifiers")
+                readStringList(request, "IdpIdentifiers"),
+                readStringMap(request, "AcrMapping")
         );
         ObjectNode response = objectMapper.createObjectNode();
         response.set("IdentityProvider", identityProviderToNode(provider, request.has("IdpIdentifiers")));
@@ -496,7 +497,8 @@ public class CognitoJsonHandler {
                 request.path("ProviderName").asText(),
                 readStringMap(request, "ProviderDetails"),
                 readStringMap(request, "AttributeMapping"),
-                readStringList(request, "IdpIdentifiers")
+                readStringList(request, "IdpIdentifiers"),
+                readStringMap(request, "AcrMapping")
         );
         ObjectNode response = objectMapper.createObjectNode();
         response.set("IdentityProvider", identityProviderToNode(provider, request.has("IdpIdentifiers")));
@@ -1233,6 +1235,8 @@ public class CognitoJsonHandler {
             node.set("UserAttributeUpdateSettings", objectMapper.valueToTree(p.getUserAttributeUpdateSettings()));
         }
         node.put("UserPoolTier", p.getUserPoolTier() != null ? p.getUserPoolTier() : "ESSENTIALS");
+        node.set("AcrConfiguration", objectMapper.valueToTree(
+                CognitoAcrConfiguration.effective(p.getAcrConfiguration())));
 
         return node;
     }
@@ -1349,6 +1353,10 @@ public class CognitoJsonHandler {
         provider.getProviderDetails().forEach(details::put);
         ObjectNode mapping = node.putObject("AttributeMapping");
         provider.getAttributeMapping().forEach(mapping::put);
+        if (!provider.getAcrMapping().isEmpty()) {
+            ObjectNode acrMapping = node.putObject("AcrMapping");
+            provider.getAcrMapping().forEach(acrMapping::put);
+        }
         if (includeIdpIdentifiers) {
             ArrayNode identifiers = node.putArray("IdpIdentifiers");
             provider.getIdpIdentifiers().forEach(identifiers::add);

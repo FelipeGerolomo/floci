@@ -66,10 +66,10 @@ format. Validation runs before pool or client lookup.
 
 | Action | Description |
 |--------|-------------|
-| CreateUserPool | Creates a local user pool, applying supported `floci:*` creation-time overrides from tags. |
+| CreateUserPool | Creates a local user pool, applying supported `floci:*` creation-time overrides from tags and validating `AcrConfiguration`. |
 | DescribeUserPool | Returns the stored user pool configuration. |
 | ListUserPools | Lists local user pools visible in the request region. |
-| UpdateUserPool | Updates mutable user pool settings and persisted user-pool tags. |
+| UpdateUserPool | Updates mutable user pool settings, persisted user-pool tags, and `AcrConfiguration`. |
 | DeleteUserPool | Deletes a local user pool and everything it owns: users, groups, app clients, resource servers, identity providers, revoked tokens and verification codes. Refused with `InvalidParameterException` while `DeletionProtection` is `ACTIVE` (switch it to `INACTIVE` with `UpdateUserPool` first, as on AWS) or while a domain is still configured. |
 | GetUserPoolMfaConfig | Returns the pool's MFA mode and, once configured, its software-token, SMS and email MFA, and passkey (`WebAuthnConfiguration`) settings. |
 | AddCustomAttributes | Adds 1 to 25 attributes to a user pool's schema, prefixing each name with `custom:`, or `dev:` for a `DeveloperOnlyAttribute`, and rejecting a name the schema already has. |
@@ -475,7 +475,7 @@ factor:
 
 Not emulated: the rule that an attribute used for account recovery cannot also receive MFA codes,
 `MFA_SETUP` for SMS or email in a pool that requires MFA without offering software tokens (the
-user signs in without a challenge there), and managed-login MFA.
+user signs in without a challenge there), and managed-login MFA without an ACR step-up request.
 
 ### Passkeys
 
@@ -584,6 +584,92 @@ With the app client's `PreventUserExistenceErrors` set to `ENABLED`, password au
 `NotAuthorizedException` with `Incorrect username or password` for both an unknown username and
 an incorrect password. With `LEGACY`, or when the setting is omitted, an unknown username returns
 `UserNotFoundException`. See [AWS's user-existence error behavior](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pool-managing-errors.html).
+
+### Authentication assurance and step-up
+
+Floci places `acr` and `amr` in access and ID tokens when it has a verified authentication
+context. The `amr` array records completed factors, not configured factors. A password or SRP
+proof contributes `pwd`, an email code `email_otp`, an SMS code `sms`, a verified passkey `swk`
+or `hwk`, and a software-token code `otp`. Completing two distinct local factors also adds
+`mfa`. A failed challenge adds nothing. The level is the highest fully satisfied combination:
+
+| Level | Default `acr` | Completed factors |
+|-------|---------------|-------------------|
+| 1 | `urn:cognito:loa:1` | Password or SRP |
+| 2 | `urn:cognito:loa:2` | Email or SMS sign-in code alone |
+| 3 | `urn:cognito:loa:3` | Passkey alone, or password with email or SMS code |
+| 4 | `urn:cognito:loa:4` | Password with software-token TOTP |
+
+`CreateUserPool` and `UpdateUserPool` accept the AWS `AcrConfiguration` map. Its keys are
+`Level1` through `Level4`, each containing `AcrValue`. Omitted levels retain the defaults.
+`DescribeUserPool` and create/update responses return the effective four-level map. Each value
+must have 1 to 64 printable ASCII characters without spaces, quotes or backslashes and must
+be unique, including against default values. Custom values require the Essentials or Plus
+feature plan. The setting persists with the user pool. It changes the level names in new
+tokens and step-up requests, not the factor combinations.
+
+For SDK sign-in, pass an ordered space-separated list in `TARGET_ACR_VALUES` to `USER_AUTH`.
+`PREFERRED_CHALLENGE` can select an eligible first factor. `ACCESS_TOKEN` carries an existing
+session's verified factors, and `MAX_AGE` in seconds limits their age. An expired context
+requires fresh authentication. SDK step-up and custom ACR values require Essentials or Plus;
+a Lite pool returns `FeatureUnavailableInTierException` for SDK step-up. `AdminInitiateAuth`
+uses the same `USER_AUTH` path. The challenge is bound to the same user pool, client and user,
+and a completed challenge session cannot be replayed. The API does not accept an ACR or AMR
+claim supplied by the caller. Pre token generation triggers cannot change these claims.
+
+```bash
+EP=http://localhost:4566
+aws --endpoint-url "$EP" cognito-idp initiate-auth \
+  --client-id "$CLIENT_ID" --auth-flow USER_AUTH \
+  --auth-parameters "USERNAME=alice,ACCESS_TOKEN=$ACCESS_TOKEN,TARGET_ACR_VALUES=urn:cognito:loa:4,MAX_AGE=3600"
+# Answer the returned SOFTWARE_TOKEN_MFA challenge using its Session:
+aws --endpoint-url "$EP" cognito-idp respond-to-auth-challenge \
+  --client-id "$CLIENT_ID" --challenge-name SOFTWARE_TOKEN_MFA \
+  --session "$SESSION" \
+  --challenge-responses "USERNAME=alice,SOFTWARE_TOKEN_MFA_CODE=$TOTP_CODE"
+```
+
+The same request with AWS SDK for Java 2.x uses the native Cognito operation and parameters:
+
+```java
+InitiateAuthResponse stepUp = client.initiateAuth(r -> r.clientId(clientId)
+        .authFlow(AuthFlowType.USER_AUTH)
+        .authParameters(Map.of("USERNAME", "alice", "ACCESS_TOKEN", accessToken,
+                "TARGET_ACR_VALUES", "urn:cognito:loa:4", "MAX_AGE", "3600")));
+RespondToAuthChallengeResponse completed = client.respondToAuthChallenge(r -> r.clientId(clientId)
+        .challengeName(ChallengeNameType.SOFTWARE_TOKEN_MFA)
+        .session(stepUp.session())
+        .challengeResponses(Map.of("USERNAME", "alice", "SOFTWARE_TOKEN_MFA_CODE", totpCode)));
+```
+
+Completing a new step-up factor establishes a new `auth_time`. Refresh through
+`GetTokensFromRefreshToken`, `REFRESH_TOKEN_AUTH` or OAuth `grant_type=refresh_token` keeps the
+original `acr`, `amr` and `auth_time`. Legacy refresh tokens without an authentication
+context remain usable but do not gain a higher level on refresh.
+
+OIDC identity providers can set `AcrMapping` on `CreateIdentityProvider` or
+`UpdateIdentityProvider`. Floci translates recognized user-pool `acr_values` to the IdP's names,
+maps the IdP's returned `acr` to a pool level, and retains only recognized `amr` values. An
+unknown IdP ACR maps to level 1; absent or unrecognized AMR becomes `["fed"]`. The IdP owns
+its factor verification. Values returned by the existing OIDC claim retrieval path are trusted
+as IdP assertions. When the authorize request carries `acr_values`, Floci refuses it if the
+provider's `AcrMapping` names none of the requested levels, and refuses the callback with
+`Requested authentication level is unavailable` when the level the IdP reports is below the
+lowest requested level.
+
+Managed Login accepts `acr_values`, `max_age`, and `prompt`. It reuses a browser session only
+when it meets the requested level and freshness. `prompt=login` requires a new sign-in;
+`prompt=none` without a sufficient session redirects with `login_required`. After password
+sign-in, a level-3 or level-4 request can show an SMS, email, or TOTP code page when that factor
+is enabled for the user. Its CSRF token, browser session, and one-time challenge session are
+checked before an authorization code is issued. The code and the OAuth token exchange keep the
+verified context, including with PKCE.
+
+Known limits: Managed Login without `acr_values` does not prompt for configured MFA after a
+password. Custom Lambda challenges have no standard AMR
+value; Floci reports only a password or SRP factor when that proof was actually verified.
+The exact response wording and challenge preference for the newly rolling out AWS feature have
+not been compared with a live AWS development pool.
 
 ## Custom Message Trigger
 
@@ -842,24 +928,28 @@ the callback in `CallbackURLs`. No domain is needed; on a custom domain the same
    sign-in form for that request.
 
 Choice-based sign-in applies when the pool's `SignInPolicy.AllowedFirstAuthFactors` includes
-`EMAIL_OTP` and the client's `ExplicitAuthFlows` includes `ALLOW_USER_AUTH` (on a pool above the
+`EMAIL_OTP` or `SMS_OTP` and the client's `ExplicitAuthFlows` includes `ALLOW_USER_AUTH` (on a pool above the
 Lite tier). The page then takes one step per `POST /cognito-idp/login`. Up to the password or the
 code, every username gets the same pages, so they do not tell who has an account, which factors
 they have, or whether they can sign in:
 
 1. The username.
-2. The factor, as buttons that post `challenge=PASSWORD` or `challenge=EMAIL_OTP`, when the policy
-   allows both. When it allows only `EMAIL_OTP`, every username goes straight to the code.
+2. The factor, as buttons that post `challenge=PASSWORD`, `challenge=EMAIL_OTP`, or
+   `challenge=SMS_OTP`, or `challenge=WEB_AUTHN` when the policy allows them. With one code
+   factor, every username goes straight to its code page.
 3. For `PASSWORD`, the username and password form, where a user without a password fails as a
-   wrong password does. For `EMAIL_OTP`, the page sends a code through the `USER_AUTH` `EMAIL_OTP`
-   challenge, so it arrives in Floci's SES (readable at `/_aws/ses`), and shows a code field. The
+   wrong password does. For `EMAIL_OTP` or `SMS_OTP`, the page sends a code through the matching `USER_AUTH`
+   challenge, so it arrives in Floci's SES (`/_aws/ses`) or SNS (`/_aws/sns`), and shows a code field. The
    username and the challenge's `Session` travel in hidden fields. A correct code signs the user
    in as the password does: the session cookie, and a redirect to the callback with `code` and
    `state`. A wrong code shows the code field again with
    `Invalid verification code provided, please try again.` and the same session, so the user can
    try again until the session (the client's `AuthSessionValidity`) or the code runs out.
+   For `WEB_AUTHN`, the page asks the browser's `navigator.credentials.get()` for an assertion
+   and posts it to the same form; the server verifies the signed challenge and records `swk`
+   or `hwk` before issuing an authorization code.
 
-Only a user who can sign in and has a verified email is sent a code. Anyone else, an unknown user
+Only a user who can sign in and has a verified email or phone number for the chosen factor is sent a code. Anyone else, an unknown user
 included, gets the same code field, but no message is sent and every code is wrong. Asking again
 within 30 seconds, before Floci sends another code, shows the code field for the code already
 sent. Why a user cannot sign in (disabled, unconfirmed, a password reset or a new password
@@ -880,10 +970,10 @@ recommends. A failed PKCE check spends the code; a request naming the wrong clie
 
 Differences from AWS:
 
-- **No challenge pages.** A user who must change or reset their password, or who is not
-  confirmed, sees an error on the form instead. Sign-up, forgot-password, MFA and passkey
-  pages are not served, choice-based sign-in offers no `SMS_OTP` or `WEB_AUTHN` factor, and
-  `prompt`, `lang` and `idp_identifier` are ignored.
+- **Limited challenge pages.** A user who must change or reset their password, or who is not
+  confirmed, sees an error on the form instead. Sign-up and forgot-password pages are not
+  served. The MFA code page is available for password-based ACR step-up. Choice-based sign-in
+  offers `WEB_AUTHN` with a browser passkey button. `lang` and `idp_identifier` are ignored.
 - **Errors are JSON.** An authorization request error returns `400` with an OAuth error body,
   even after `redirect_uri` is validated, where AWS redirects the error to the callback. The
   exception is an unallowed `scope`, which is redirected as on AWS.
@@ -971,7 +1061,7 @@ Floci follows real Cognito semantics for pools created with `UsernameAttributes`
   the exact `USERNAME` value sent: `Base64(HMAC-SHA256(USERNAME + clientId, clientSecret))`.
 - In `CUSTOM_AUTH` / SRP flows, `ChallengeParameters.USERNAME` echoes the **UUID** (as real AWS does);
   the `RespondToAuthChallenge` `SECRET_HASH` is validated against the `USERNAME` sent that round. That
-  `USERNAME` must still resolve to the session's user — the UUID or any of its current aliases — and a
+  `USERNAME` must still resolve to the session's user, the UUID or any of its current aliases, and a
   value naming a different user is rejected with `NotAuthorizedException`.
 - The same holds for the `USERNAME` of the other challenge responses (`NEW_PASSWORD_REQUIRED`,
   `MFA_SETUP`, `SOFTWARE_TOKEN_MFA`, and the SMS and email MFA codes): the session keeps the UUID, and the

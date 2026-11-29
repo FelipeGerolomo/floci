@@ -34,6 +34,7 @@ import io.floci.aws.services.acm.AcmService;
 import io.floci.aws.services.acm.model.Certificate;
 import io.floci.aws.services.acm.model.CertificateStatus;
 import io.floci.aws.services.cognito.model.CognitoAuthEvent;
+import io.floci.aws.services.cognito.model.CognitoAuthenticationContext;
 import io.floci.aws.services.cognito.model.CognitoGroup;
 import io.floci.aws.services.cognito.model.CognitoUser;
 import io.floci.aws.services.cognito.model.EmailMfaSettings;
@@ -153,6 +154,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      * never starts with it either, so a token minted before the field existed is never read as one with it.
      */
     private static final String REFRESH_TOKEN_AUTH_TIME_FIELD = "auth_time=";
+    private static final String REFRESH_TOKEN_AMR_FIELD = "amr=";
 
     private static final String IDENTITIES_ATTRIBUTE = "identities";
 
@@ -584,6 +586,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         to.setAccountRecoverySetting(from.getAccountRecoverySetting());
         to.setUserAttributeUpdateSettings(from.getUserAttributeUpdateSettings());
         to.setUserPoolTier(from.getUserPoolTier());
+        to.setAcrConfiguration(from.getAcrConfiguration());
     }
 
     public void addCustomAttributes(String userPoolId, List<Map<String, Object>> customAttributes) {
@@ -795,6 +798,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                     (Map<String, Object>) request.get("UserAttributeUpdateSettings")));
         }
         if (request.containsKey("UserPoolTier")) pool.setUserPoolTier((String) request.get("UserPoolTier"));
+        if (request.containsKey("AcrConfiguration")) {
+            pool.setAcrConfiguration(CognitoAcrConfiguration.validate(request.get("AcrConfiguration"),
+                    pool.getUserPoolTier()));
+        } else if ("LITE".equals(pool.getUserPoolTier()) && !pool.getAcrConfiguration().isEmpty()) {
+            throw new AwsException("FeatureUnavailableInTierException",
+                    "AcrConfiguration requires the Essentials tier or higher", 400);
+        }
     }
 
     private void validateAccountRecoverySetting(UserPool pool) {
@@ -1757,6 +1767,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                                                    Map<String, String> providerDetails,
                                                    Map<String, String> attributeMapping,
                                                    List<String> idpIdentifiers) {
+        return createIdentityProvider(userPoolId, providerName, providerType, providerDetails, attributeMapping,
+                idpIdentifiers, null);
+    }
+
+    public IdentityProvider createIdentityProvider(String userPoolId, String providerName, String providerType,
+                                                   Map<String, String> providerDetails,
+                                                   Map<String, String> attributeMapping,
+                                                   List<String> idpIdentifiers, Map<String, String> acrMapping) {
         describeUserPool(userPoolId);
         if (providerName == null || providerName.isBlank()) {
             throw new AwsException("InvalidParameterException", "ProviderName is required", 400);
@@ -1787,6 +1805,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                     : new LinkedHashMap<>(attributeMapping));
             provider.setIdpIdentifiers(idpIdentifiers == null
                     ? new ArrayList<>() : new ArrayList<>(idpIdentifiers));
+            Map<String, String> validatedAcrMapping = CognitoAcrConfiguration.validateIdpMapping(acrMapping);
+            provider.setAcrMapping(validatedAcrMapping == null ? new LinkedHashMap<>() : validatedAcrMapping);
             identityProviderStore.put(key, provider);
             return provider;
         }
@@ -1815,6 +1835,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                                                    Map<String, String> providerDetails,
                                                    Map<String, String> attributeMapping,
                                                    List<String> idpIdentifiers) {
+        return updateIdentityProvider(userPoolId, providerName, providerDetails, attributeMapping, idpIdentifiers,
+                null);
+    }
+
+    public IdentityProvider updateIdentityProvider(String userPoolId, String providerName,
+                                                   Map<String, String> providerDetails,
+                                                   Map<String, String> attributeMapping,
+                                                   List<String> idpIdentifiers, Map<String, String> acrMapping) {
         describeUserPool(userPoolId);
         String key = identityProviderKey(userPoolId, providerName);
         synchronized (identityProviderLock) {
@@ -1831,6 +1859,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             }
             if (idpIdentifiers != null) {
                 provider.setIdpIdentifiers(new ArrayList<>(idpIdentifiers));
+            }
+            if (acrMapping != null) {
+                provider.setAcrMapping(CognitoAcrConfiguration.validateIdpMapping(acrMapping));
             }
             provider.setLastModifiedDate(System.currentTimeMillis() / 1000L);
             identityProviderStore.put(key, provider);
@@ -1865,6 +1896,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         copy.setProviderType(source.getProviderType());
         copy.setProviderDetails(new LinkedHashMap<>(source.getProviderDetails()));
         copy.setAttributeMapping(new LinkedHashMap<>(source.getAttributeMapping()));
+        copy.setAcrMapping(new LinkedHashMap<>(source.getAcrMapping()));
         copy.setIdpIdentifiers(new ArrayList<>(source.getIdpIdentifiers()));
         copy.setCreationDate(source.getCreationDate());
         copy.setLastModifiedDate(source.getLastModifiedDate());
@@ -3895,10 +3927,42 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         return authFlowHandler.startManagedLoginEmailOtp(describeUserPool(client.getUserPoolId()), client, username);
     }
 
+    String startManagedLoginOtp(UserPoolClient client, String username, String challenge) {
+        return authFlowHandler.startManagedLoginOtp(describeUserPool(client.getUserPoolId()), client, username,
+                challenge);
+    }
+
     /** See {@link CognitoAuthFlowHandler#completeManagedLoginEmailOtp}. */
     CognitoUser completeManagedLoginEmailOtp(UserPoolClient client, String session, String code) {
         return authFlowHandler.completeManagedLoginEmailOtp(describeUserPool(client.getUserPoolId()), client,
                 session, code);
+    }
+
+    CognitoUser completeManagedLoginOtp(UserPoolClient client, String session, String code, String challenge) {
+        return authFlowHandler.completeManagedLoginOtp(describeUserPool(client.getUserPoolId()), client,
+                session, code, challenge);
+    }
+
+    Map<String, Object> startManagedLoginWebAuthn(UserPoolClient client, String username) {
+        return authFlowHandler.startManagedLoginWebAuthn(describeUserPool(client.getUserPoolId()), client, username);
+    }
+
+    CognitoAuthFlowHandler.ManagedWebAuthnResult completeManagedLoginWebAuthn(UserPoolClient client,
+                                                                               String session, String credential) {
+        return authFlowHandler.completeManagedLoginWebAuthn(describeUserPool(client.getUserPoolId()), client,
+                session, credential);
+    }
+
+    Optional<Map<String, Object>> startManagedLoginStepUp(UserPoolClient client, CognitoUser user,
+                                                            CognitoAuthenticationContext context, int targetLevel) {
+        return authFlowHandler.startManagedLoginStepUp(describeUserPool(client.getUserPoolId()), client, user,
+                context, targetLevel);
+    }
+
+    CognitoAuthenticationContext completeManagedLoginStepUp(UserPoolClient client, String username,
+                                                              String challengeName, String session, String code) {
+        return authFlowHandler.completeManagedLoginStepUp(describeUserPool(client.getUserPoolId()), client,
+                username, challengeName, session, code);
     }
 
     public Map<String, Object> respondToAuthChallenge(String clientId, String challengeName,
@@ -4362,7 +4426,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      * authenticator's new signature counter, both under the user's lock, so two sign-ins with one
      * passkey cannot both pass the counter check. Returns whether the authenticator verified the user.
      */
-    boolean verifyWebAuthnSignIn(UserPool pool, String username, byte[] challenge, String credentialJson) {
+    record VerifiedWebAuthnFactor(boolean userVerified, String method) {}
+
+    VerifiedWebAuthnFactor verifyWebAuthnSignIn(UserPool pool, String username, byte[] challenge,
+                                                String credentialJson) {
         String relyingPartyId = webAuthnRelyingPartyId(pool);
         CognitoUser resolved = adminGetUser(pool.getId(), username);
         synchronized (userLock(pool.getId(), resolved.getUsername())) {
@@ -4374,7 +4441,8 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             credential.setSignCount(assertion.signCount());
             credential.setUserVerified(credential.isUserVerified() || assertion.userVerified());
             userStore.put(userKey(pool.getId(), user.getUsername()), user);
-            return assertion.userVerified();
+            return new VerifiedWebAuthnFactor(assertion.userVerified(),
+                    "cross-platform".equals(credential.getAuthenticatorAttachment()) ? "hwk" : "swk");
         }
     }
 
@@ -4985,7 +5053,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         // Use refresh token UUID as origin_jti for derived tokens
         Map<String, Object> result = new HashMap<>();
         result.put("AuthenticationResult", accessAndIdTokens(user, pool, client, override, refreshTokenUuid,
-                scopes, refreshTokenAuthTime(parts, issuedAt)));
+                scopes, refreshTokenAuthTime(parts, issuedAt), refreshTokenContext(parts)));
         return result;
     }
 
@@ -5092,10 +5160,16 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     Map<String, Object> generateAuthResultForHostedAuth(CognitoUser user, UserPool pool, UserPoolClient client,
                                                         ClaimsOverride protocolClaims, List<String> grantedScopes,
                                                         Instant authTime) {
+        return generateAuthResultForHostedAuth(user, pool, client, protocolClaims, grantedScopes, authTime, null);
+    }
+
+    Map<String, Object> generateAuthResultForHostedAuth(CognitoUser user, UserPool pool, UserPoolClient client,
+                                                        ClaimsOverride protocolClaims, List<String> grantedScopes,
+                                                        Instant authTime, CognitoAuthenticationContext context) {
         List<String> scopes = scopesStillAllowed(client, grantedScopes);
         ClaimsOverride trigger = authFlowHandler.preTokenGenerationForHostedAuth(pool, client, user, scopes);
         return generateAuthResult(user, pool, client, mergeUnderProtocolClaims(trigger, protocolClaims),
-                UUID.randomUUID().toString(), scopes, authTime.getEpochSecond());
+                UUID.randomUUID().toString(), scopes, authTime.getEpochSecond(), context);
     }
 
     /**
@@ -5168,7 +5242,12 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     }
 
     Map<String, Object> generateAuthResult(CognitoUser user, UserPool pool, UserPoolClient client, ClaimsOverride override, String originJti) {
-        return generateAuthResult(user, pool, client, override, originJti, null, null);
+        return generateAuthResult(user, pool, client, override, originJti, null, null, null);
+    }
+
+    Map<String, Object> generateAuthResult(CognitoUser user, UserPool pool, UserPoolClient client,
+                                           ClaimsOverride override, CognitoAuthenticationContext context) {
+        return generateAuthResult(user, pool, client, override, UUID.randomUUID().toString(), null, null, context);
     }
 
     /**
@@ -5180,13 +5259,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      */
     private Map<String, Object> generateAuthResult(CognitoUser user, UserPool pool, UserPoolClient client,
                                                    ClaimsOverride override, String originJti,
-                                                   List<String> grantedScopes, Long authTime) {
+                                                   List<String> grantedScopes, Long authTime,
+                                                   CognitoAuthenticationContext context) {
         long issuedAt = System.currentTimeMillis();
         long signedInAt = authTime != null ? authTime : issuedAt / 1000L;
         Map<String, Object> auth = accessAndIdTokens(user, pool, client, override, originJti, grantedScopes,
-                signedInAt);
+                signedInAt, context);
         auth.put("RefreshToken", buildRefreshToken(pool, user.getUsername(), client.getClientId(), issuedAt,
-                originJti, grantedScopes, signedInAt));
+                originJti, grantedScopes, signedInAt, context));
         return auth;
     }
 
@@ -5199,13 +5279,20 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     Map<String, Object> accessAndIdTokens(CognitoUser user, UserPool pool, UserPoolClient client,
                                           ClaimsOverride override, String originJti,
                                           List<String> grantedScopes, long authTime) {
+        return accessAndIdTokens(user, pool, client, override, originJti, grantedScopes, authTime, null);
+    }
+
+    Map<String, Object> accessAndIdTokens(CognitoUser user, UserPool pool, UserPoolClient client,
+                                          ClaimsOverride override, String originJti,
+                                          List<String> grantedScopes, long authTime,
+                                          CognitoAuthenticationContext context) {
         List<String> accessScopes = grantedScopes == null ? API_SIGN_IN_SCOPES : grantedScopes;
         Map<String, Object> auth = new HashMap<>();
         auth.put("AccessToken", generateSignedJwt(user, pool, "access", client, override, originJti, accessScopes,
-                authTime));
+                authTime, context));
         if (grantedScopes == null || grantedScopes.contains("openid")) {
             auth.put("IdToken", generateSignedJwt(user, pool, "id", client, override, originJti, accessScopes,
-                    authTime));
+                    authTime, context));
         }
         auth.put("ExpiresIn", resolveAccessTokenLifetimeSeconds(client));
         auth.put("TokenType", "Bearer");
@@ -5217,7 +5304,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     }
 
     String generateSignedJwt(CognitoUser user, UserPool pool, String type, UserPoolClient client, ClaimsOverride override, String originJti) {
-        return generateSignedJwt(user, pool, type, client, override, originJti, API_SIGN_IN_SCOPES, null);
+        return generateSignedJwt(user, pool, type, client, override, originJti, API_SIGN_IN_SCOPES, null, null);
     }
 
     /**
@@ -5227,7 +5314,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      */
     private String generateSignedJwt(CognitoUser user, UserPool pool, String type, UserPoolClient client,
                                      ClaimsOverride override, String originJti, List<String> accessScopes,
-                                     Long authTime) {
+                                     Long authTime, CognitoAuthenticationContext context) {
         String header = encodeJwtHeader(pool);
         long now = System.currentTimeMillis() / 1000L;
         long lifetimeSeconds = resolveTokenLifetimeSeconds(client, type);
@@ -5271,6 +5358,13 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
         }
 
         applyClaimsOverride(claims, override, type);
+        if (context != null) {
+            int level = context.level();
+            if (level > 0) {
+                claims.put("acr", CognitoAcrConfiguration.value(pool.getAcrConfiguration(), level));
+            }
+            claims.put("amr", context.amr());
+        }
 
         return signJwt(header, encodeJsonBase64Url(claims), getSigningPrivateKey(pool));
     }
@@ -5372,6 +5466,7 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      */
     private static boolean isTriggerProtectedClaim(String claim, boolean isAccess) {
         return "sub".equals(claim) || "auth_time".equals(claim)
+                || "acr".equals(claim) || "amr".equals(claim)
                 || (isAccess ? "username" : "cognito:username").equals(claim);
     }
 
@@ -6138,6 +6233,11 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
      */
     String buildRefreshToken(UserPool pool, String username, String clientId, long issuedAt, String originJti,
                              List<String> grantedScopes, long authTime) {
+        return buildRefreshToken(pool, username, clientId, issuedAt, originJti, grantedScopes, authTime, null);
+    }
+
+    String buildRefreshToken(UserPool pool, String username, String clientId, long issuedAt, String originJti,
+                             List<String> grantedScopes, long authTime, CognitoAuthenticationContext context) {
         if (ensureRefreshTokenSecret(pool)) {
             poolStore.put(pool.getId(), pool);
         }
@@ -6146,6 +6246,9 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 + "|" + REFRESH_TOKEN_AUTH_TIME_FIELD + authTime;
         if (grantedScopes != null) {
             raw += "|" + REFRESH_TOKEN_SCOPE_FIELD + Base64Url.encode(String.join(" ", grantedScopes));
+        }
+        if (context != null) {
+            raw += "|" + REFRESH_TOKEN_AMR_FIELD + Base64Url.encode(context.serialize());
         }
         String signature = hmacSha256(refreshTokenSecretBytes(pool), raw);
         return Base64.getEncoder().withoutPadding()
@@ -6175,6 +6278,10 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
             String payload = raw.substring(0, signatureAt);
             String[] parts = payload.split("\\|", -1);
             int end = parts.length;
+            boolean hasContext = parts[end - 1].startsWith(REFRESH_TOKEN_AMR_FIELD);
+            if (hasContext) {
+                end--;
+            }
             boolean hasScopes = parts[end - 1].startsWith(REFRESH_TOKEN_SCOPE_FIELD);
             if (hasScopes) {
                 end--;
@@ -6196,13 +6303,18 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
                 return null;
             }
             int usernameEnd = end - 3;
-            String[] fields = new String[hasScopes ? 7 : 6];
+            String[] fields = new String[hasContext ? 8 : hasScopes ? 7 : 6];
             fields[0] = parts[0];
             fields[1] = String.join("|", Arrays.copyOfRange(parts, 1, usernameEnd));
             System.arraycopy(parts, usernameEnd, fields, 2, 3);
             fields[5] = hasAuthTime ? parts[end].substring(REFRESH_TOKEN_AUTH_TIME_FIELD.length()) : "";
             if (hasScopes) {
-                fields[6] = Base64Url.decode(parts[parts.length - 1].substring(REFRESH_TOKEN_SCOPE_FIELD.length()));
+                fields[6] = Base64Url.decode(parts[hasContext ? parts.length - 2 : parts.length - 1]
+                        .substring(REFRESH_TOKEN_SCOPE_FIELD.length()));
+            }
+            if (hasContext) {
+                fields[7] = Base64Url.decode(parts[parts.length - 1].substring(REFRESH_TOKEN_AMR_FIELD.length()));
+                CognitoAuthenticationContext.deserialize(fields[7]);
             }
             return fields;
         } catch (Exception ignored) { }
@@ -6211,10 +6323,14 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
 
     /** The scopes of the OAuth grant a parsed refresh token belongs to, or null for a sign-in through the API. */
     static List<String> refreshTokenScopes(String[] parts) {
-        if (parts.length < 7) {
+        if (parts.length < 7 || parts[6] == null) {
             return null;
         }
         return parts[6].isEmpty() ? List.of() : List.of(parts[6].split(" "));
+    }
+
+    static CognitoAuthenticationContext refreshTokenContext(String[] parts) {
+        return parts.length < 8 ? null : CognitoAuthenticationContext.deserialize(parts[7]);
     }
 
     /**
@@ -6228,6 +6344,44 @@ public class CognitoService implements ResourceProvider, StoredResourceArns {
     }
 
     record VerifiedAccessToken(String username, String poolId, String subject, String clientId) {}
+
+    record VerifiedStepUpToken(CognitoAuthenticationContext context, long authTime) {}
+
+    VerifiedStepUpToken verifyStepUpToken(String token, UserPool pool, UserPoolClient client, CognitoUser user) {
+        VerifiedAccessToken verified = verifyAccessToken(token);
+        if (!pool.getId().equals(verified.poolId()) || !client.getClientId().equals(verified.clientId())
+                || !user.getUsername().equals(verified.username())
+                || !user.getAttributes().getOrDefault("sub", user.getUsername()).equals(verified.subject())) {
+            throw new AwsException("NotAuthorizedException", "Access token does not match user or client", 400);
+        }
+        if (user.getFederatedProviderName() != null) {
+            return new VerifiedStepUpToken(new CognitoAuthenticationContext(List.of()), 0L);
+        }
+        try {
+            JsonNode claims = verifyJwtSignatureAndIssuer(token).claims();
+            JsonNode methods = claims.path("amr");
+            long authTime = claims.path("auth_time").asLong(0L);
+            if (!methods.isArray() || authTime <= 0L || authTime > System.currentTimeMillis() / 1000L) {
+                return new VerifiedStepUpToken(new CognitoAuthenticationContext(List.of()), 0L);
+            }
+            List<String> factors = new ArrayList<>();
+            for (JsonNode method : methods) {
+                if (!method.isTextual()) {
+                    return new VerifiedStepUpToken(new CognitoAuthenticationContext(List.of()), 0L);
+                }
+                if (!"mfa".equals(method.asText())) {
+                    factors.add(method.asText());
+                }
+            }
+            return new VerifiedStepUpToken(new CognitoAuthenticationContext(factors), authTime);
+        } catch (IllegalArgumentException e) {
+            // The token verified but names a method this emulator does not track, so it proves no factor.
+            LOG.debugv("Step-up access token carries no usable amr for {0}: {1}", user.getUsername(), e.getMessage());
+            return new VerifiedStepUpToken(new CognitoAuthenticationContext(List.of()), 0L);
+        } catch (Exception e) {
+            throw new AwsException("NotAuthorizedException", "Invalid access token", 400);
+        }
+    }
 
     /** Verified JWT details for services that enforce Cognito user-pool authorizers. */
     public record VerifiedApiGatewayToken(String poolId, String tokenUse, Map<String, Object> claims) {}

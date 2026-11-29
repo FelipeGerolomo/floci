@@ -89,7 +89,7 @@ class CognitoTotpMfaTest {
                 .authParameters(Map.of("USERNAME", USERNAME, "PASSWORD", PASSWORD)));
     }
 
-    private static String totp(String secret, Instant now) throws Exception {
+    static String totp(String secret, Instant now) throws Exception {
         byte[] key = new byte[secret.length() * 5 / 8];
         int buffer = 0;
         int bits = 0;

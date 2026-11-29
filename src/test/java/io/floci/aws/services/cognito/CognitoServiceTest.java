@@ -124,6 +124,22 @@ class CognitoServiceTest {
     private RegionResolver regionResolver;
     private AcmService acmService;
 
+    @Test
+    void acrConfigurationPersistsThroughPoolUpdatesAndLegacyRecords() throws Exception {
+        UserPool created = service.createUserPool(Map.of("PoolName", "acr-config",
+                "AcrConfiguration", Map.of("Level4", Map.of("AcrValue", "urn:bank:loa:4"))), "us-east-1");
+        assertEquals("urn:bank:loa:4", CognitoAcrConfiguration.value(
+                service.describeUserPool(created.getId()).getAcrConfiguration(), 4));
+
+        service.updateUserPool(Map.of("UserPoolId", created.getId(), "PoolName", "renamed"), "us-east-1");
+        UserPool restored = MAPPER.readValue(MAPPER.writeValueAsBytes(service.describeUserPool(created.getId())),
+                UserPool.class);
+        assertEquals("urn:bank:loa:4", CognitoAcrConfiguration.value(restored.getAcrConfiguration(), 4));
+
+        UserPool legacy = MAPPER.readValue("{\"id\":\"legacy\"}", UserPool.class);
+        assertEquals("urn:cognito:loa:1", CognitoAcrConfiguration.value(legacy.getAcrConfiguration(), 1));
+    }
+
     @BeforeEach
     void setUp() {
         poolStore = new InMemoryStorage<>();

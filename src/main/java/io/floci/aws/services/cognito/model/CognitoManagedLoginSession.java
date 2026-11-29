@@ -7,5 +7,10 @@ import java.time.Instant;
  * {@code username} is the user's canonical username, not the alias they typed. {@code authTime} is
  * when the user signed in, which every token issued through the session carries as {@code auth_time}.
  */
-public record CognitoManagedLoginSession(String userPoolId, String username, Instant authTime, Instant expiresAt) {
+public record CognitoManagedLoginSession(String userPoolId, String username, Instant authTime, Instant expiresAt,
+                                         CognitoAuthenticationContext context) {
+
+    public CognitoManagedLoginSession(String userPoolId, String username, Instant authTime, Instant expiresAt) {
+        this(userPoolId, username, authTime, expiresAt, null);
+    }
 }
